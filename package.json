@@ -17,7 +17,8 @@
 		"@fortawesome/fontawesome-svg-core": "^7.2.0",
 		"@fortawesome/free-solid-svg-icons": "^7.2.0",
 		"leaflet": "^1.9.4",
-		"leaflet-imageoverlay-rotated": "^0.2.1"
+		"leaflet-imageoverlay-rotated": "^0.2.1",
+		"leaflet-rotate": "^0.6.2"
 	},
 	"devDependencies": {
 		"@eslint/compat": "^2.0.4",
