@@ -15,8 +15,8 @@
 		isOpen = false;
 	}
 
-	function handlePlan() {
-		dispatch('plan', { kilometers, controls });
+	function handlePlan(start = false) {
+		dispatch('plan', { kilometers, controls, start });
 		closeModal();
 	}
 </script>
@@ -72,7 +72,10 @@
 
 			<div class="modal-footer">
 				<button class="btn-cancel" type="button" onclick={closeModal}>Cancel</button>
-				<button class="btn-plan" type="button" onclick={handlePlan}>Plan Course</button>
+				<button class="btn-plan" type="button" onclick={() => handlePlan(false)}>Plan Course</button>
+				<button class="btn-plan btn-start" type="button" onclick={() => handlePlan(true)}>
+					Plan &amp; start run
+				</button>
 			</div>
 		</div>
 	</div>
@@ -238,5 +241,25 @@
 
 	.btn-plan:hover {
 		background: #2563eb;
+	}
+
+	.btn-start {
+		background: #db2777;
+		font-weight: 700;
+	}
+
+	.btn-start:hover {
+		background: #be185d;
+	}
+
+	@media (max-width: 480px) {
+		.modal-footer {
+			flex-wrap: wrap;
+		}
+
+		.btn-start {
+			flex-basis: 100%;
+			order: -1;
+		}
 	}
 </style>

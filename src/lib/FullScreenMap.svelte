@@ -13,7 +13,7 @@
 	} from 'leaflet';
 	import locationSvg from '$lib/assets/location-crosshairs-solid-full.svg?raw';
 	import CoursePlannerModal from '$lib/CoursePlannerModal.svelte';
-	import { generateCourse, isNearControl, type OrienteeringCourse } from '$lib/courseGenerator';
+	import { generateCourse, type OrienteeringCourse } from '$lib/courseGenerator';
 	import { faCircleNodes } from '@fortawesome/free-solid-svg-icons';
 
 	type TrailPoint = {
@@ -71,6 +71,19 @@
 	let acceptControlEdit = $state<() => void>(() => {});
 	let rejectControlEdit = $state<() => void>(() => {});
 
+	// Run mode: follow the course leg by leg with automatic punching.
+	const RUN_CONTROL_RADIUS_M = 25;
+	const RUN_DWELL_MS = 3000;
+	let runActive = $state(false);
+	let runFinished = $state(false);
+	let runNextIndex = $state(1);
+	let runDistanceM: number | null = $state(null);
+	let runAccuracyM: number | null = $state(null);
+	let runDwellMs = $state(0);
+	let startRun = $state<() => void>(() => {});
+	let stopRun = $state<() => void>(() => {});
+	let punchCurrentControl = $state<() => void>(() => {});
+
 
 	const MAP_CONFIGS = {
 		osm: {
@@ -83,11 +96,6 @@
 			attribution: '&copy; OpenStreetMap contributors | &copy; CyclOSM',
 			name: 'CyclOSM'
 		},
-		gokartor: {
-			url: 'https://kartor.gokartor.se/topo/{z}/{y}/{x}.png',
-			attribution: '&copy; GoKartor AB',
-			name: 'GoKartor'
-		},
 		stockholmGra: {
 			url: 'https://kartor.stockholm.se/bios/wms/app/baggis/web/WMS_STHLM_STOCKHOLMSKARTA_GRA',
 			attribution: 'Kartbakgrund: Stockholms stad (WMS)',
@@ -99,9 +107,9 @@
 	const LOCATION_TIMEOUT_MS = 10000;
 	const TRAIL_LOG_INTERVAL_MS = 3000; // Log position every 3 seconds
 	const OMAPS_REFRESH_DEBOUNCE_MS = 160;
-	// High-res Omaps overlays kick in at zoom 14 because the GoKartor background
-	// (used under the Omaps layer) tops out at native zoom 14 in EPSG:3006.
-	const OMAPS_HIGHRES_MIN_ZOOM = 14;
+	// High-res Omaps overlays kick in at zoom 17 (Web Mercator), roughly the
+	// scale where the low-res preview images start to look blurry.
+	const OMAPS_HIGHRES_MIN_ZOOM = 17;
 	const OMAPS_MAX_VISIBLE_OVERLAYS = 12;
 	const OMAPS_LOWRES_OPACITY = 0.5;
 	const OMAPS_HIGHRES_OPACITY = 1;
@@ -111,6 +119,7 @@
 	let map!: LeafletMap;
 	let isMapReady = false;
 	let drawCourse: (course: OrienteeringCourse) => void = () => {};
+	let stopRunTicker: () => void = () => {};
 	let drawnCourseLayers: Layer[] = [];
 	let lastTrailLogTime = 0;
 	// Cached Leaflet module — populated inside initializeMap. Avoids repeated
@@ -260,7 +269,45 @@
 		return deserializeCourse(serialized);
 	}
 
-	function handlePlanCourse(event: CustomEvent<{ kilometers: number; controls: number }>) {
+	// Create (or wake up) the shared AudioContext. Must run inside a user
+	// gesture, otherwise mobile browsers keep it muted for the whole run.
+	function primeAudio(): void {
+		const AudioContextCtor =
+			window.AudioContext ||
+			(window as Window & { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+		if (!AudioContextCtor) return;
+		if (!sharedAudioContext || sharedAudioContext.state === 'closed') {
+			sharedAudioContext = new AudioContextCtor();
+		}
+		if (sharedAudioContext.state === 'suspended') {
+			void sharedAudioContext.resume().catch(() => {});
+		}
+	}
+
+	function getCurrentPositionOnce(): Promise<{ lat: number; lng: number }> {
+		return new Promise((resolve, reject) => {
+			if (!('geolocation' in navigator)) {
+				reject(new Error('Geolocation is not supported'));
+				return;
+			}
+			navigator.geolocation.getCurrentPosition(
+				(position) =>
+					resolve({ lat: position.coords.latitude, lng: position.coords.longitude }),
+				reject,
+				{ enableHighAccuracy: true, maximumAge: LOCATION_MAX_AGE_MS, timeout: LOCATION_TIMEOUT_MS }
+			);
+		});
+	}
+
+	async function handlePlanCourse(
+		event: CustomEvent<{ kilometers: number; controls: number; start?: boolean }>
+	) {
+		const { kilometers, controls, start } = event.detail;
+		if (start) {
+			// Still inside the click that opened the run: unlock audio now.
+			primeAudio();
+		}
+
 		if (!isMapReady) {
 			error = 'Map is not ready yet.';
 			return;
@@ -268,20 +315,28 @@
 
 		rejectControlEdit();
 
-		const detail = event.detail;
-		const { kilometers, controls } = detail;
-
-		if (!userPosition) {
-			error = 'Please enable location tracking first.';
-			return;
+		let position = userPosition;
+		if (!position) {
+			error = 'Finding your position…';
+			try {
+				position = await getCurrentPositionOnce();
+				userPosition = position;
+			} catch {
+				error = 'Could not get your position. Enable location access and try again.';
+				return;
+			}
 		}
 
 		try {
-			activeCourse = generateCourse(map, userPosition.lat, userPosition.lng, kilometers, controls);
+			if (runActive) stopRun();
+			error = 'Finding streets, paths and forest nearby…';
+			const course = await generateCourse(position.lat, position.lng, kilometers, controls);
+			activeCourse = course;
 			foundControls = new SvelteSet<number>();
 			drawCourse(activeCourse);
 			updateCourseInUrl(activeCourse);
 			error = null;
+			if (start) startRun();
 		} catch (err) {
 			error = err instanceof Error ? err.message : 'Failed to generate course';
 		}
@@ -615,6 +670,10 @@ ${trkpts}
 			// Side-effect import: registers L.imageOverlay.rotated for georeferenced
 			// rotated image overlays (used for high-res Omaps images).
 			await import('leaflet-imageoverlay-rotated');
+			// leaflet-rotate patches the global Leaflet instance to add map bearing
+			// support, used by run mode to turn the current leg "up" on screen.
+			(globalThis as typeof globalThis & { L?: typeof L }).L = L;
+			await import('leaflet-rotate');
 
 			const clearControlEditMarker = () => {
 				if (controlEditMarker) {
@@ -707,45 +766,6 @@ ${trkpts}
 				error = 'Drag control and confirm with Accept or Reject.';
 			};
 
-			// Import proj4 and proj4leaflet
-			const proj4Module = await import('proj4');
-			const proj4 = proj4Module.default;
-
-			// Set globals for proj4leaflet
-			const projWindow = window as Window & { L?: typeof L; proj4?: typeof proj4 };
-			projWindow.L = L;
-			projWindow.proj4 = proj4;
-
-			// Import proj4leaflet
-			await import('proj4leaflet');
-
-			// Get the extended L with Proj
-			const LWithProj = L as typeof L & {
-				Proj?: {
-					CRS: new (
-						code: string,
-						proj4def: string,
-						options: { resolutions: number[]; origin: [number, number] }
-					) => LeafletMap['options']['crs'];
-				};
-			};
-
-			// Create GoKartor CRS if proj4leaflet is available
-			let goKartorCrs = null;
-			if (LWithProj.Proj) {
-				goKartorCrs = new LWithProj.Proj.CRS(
-					'EPSG:3006',
-					'+proj=utm +zone=33 +ellps=GRS80 +towgs84=0,0,0,0,0,0,0 +units=m +no_defs',
-					{
-						resolutions: [16384, 8192, 4096, 2048, 1024, 512, 256, 128, 64, 32, 16, 8, 4, 2, 1, 0.5],
-						origin: [265000, 7680000]
-					}
-				);
-			}
-
-			const defaultCrs = L.CRS.EPSG3857;
-			const initialCrs = goKartorCrs ?? defaultCrs;
-			const initialMaxZoom = goKartorCrs ? 15 : 19;
 			let isOmapsLayerActive = false;
 			let omapsPolygons: OMapsPolygon[] | null = null;
 			let omapsPolygonsRequest: Promise<OMapsPolygon[]> | null = null;
@@ -759,19 +779,17 @@ ${trkpts}
 
 			// Initialize map centered on the requested location in Älvsjö
 			map = L.map(mapContainer, {
+				rotate: true,
+				bearing: 0,
+				touchRotate: false,
+				rotateControl: false,
 				zoomControl: true,
 				minZoom: 4,
-				maxZoom: initialMaxZoom,
-				crs: initialCrs,
+				maxZoom: 19,
 				zoomAnimation: false,
 				markerZoomAnimation: false
-			}).setView([59.2754, 17.9819], 12);
+			}).setView([59.2754, 17.9819], 15);
 			isMapReady = true;
-
-			let usingGoKartorCrs = !!goKartorCrs;
-			if (usingGoKartorCrs) {
-				map.setMaxZoom(14);
-			}
 
 			map.whenReady(() => {
 				map.invalidateSize();
@@ -788,20 +806,10 @@ ${trkpts}
 				maxZoom: 19
 			});
 
-			const goKartorLayer = L.tileLayer(MAP_CONFIGS.gokartor.url, {
-				attribution: MAP_CONFIGS.gokartor.attribution,
-				maxZoom: 14
-			});
-
-			// Use GoKartor tiles as the background for the Omaps composite layer.
-			// Requires the GoKartor (EPSG:3006) CRS to be active so tiles align — the
-			// baselayerchange handler below switches the map CRS accordingly. We allow
-			// scaling tiles one zoom level beyond native (maxNativeZoom 14 → maxZoom 15)
-			// so high-res Omaps overlays still render crisply at zoom 15.
-			const omapsBackgroundLayer = L.tileLayer(MAP_CONFIGS.gokartor.url, {
-				attribution: MAP_CONFIGS.gokartor.attribution,
-				maxNativeZoom: 14,
-				maxZoom: 15
+			// OpenStreetMap tiles as the background for the Omaps composite layer.
+			const omapsBackgroundLayer = L.tileLayer(MAP_CONFIGS.osm.url, {
+				attribution: MAP_CONFIGS.osm.attribution,
+				maxZoom: 19
 			});
 			const omapsOverlayGroup = L.layerGroup();
 			const omapsCompositeLayer = L.layerGroup([omapsBackgroundLayer, omapsOverlayGroup]);
@@ -814,8 +822,8 @@ ${trkpts}
 				maxZoom: 19
 			});
 
-			// Add GoKartor as default layer
-			goKartorLayer.addTo(map);
+			// Stockholm city map is the default background layer
+			stockholmLayer.addTo(map);
 			map.invalidateSize();
 
 			const clearOmapsOverlays = () => {
@@ -1188,11 +1196,10 @@ ${trkpts}
 
 			// Create layer control
 			const baseLayers = {
-				GoKartor: goKartorLayer,
-				Omaps: omapsCompositeLayer,
+				Stockholm: stockholmLayer,
 				OpenStreetMap: osmLayer,
-				CyclOSM: cyclosmLayer,
-				Stockholm: stockholmLayer
+				Omaps: omapsCompositeLayer,
+				CyclOSM: cyclosmLayer
 			};
 
 			const layerControl = L.control.layers(baseLayers, {}, { position: 'topleft' });
@@ -1427,25 +1434,48 @@ locationButton.innerHTML = locationSvg.replace('<svg', '<svg width="18" height="
 				typeof window !== 'undefined'
 				&& (navigator.maxTouchPoints > 0
 					|| window.matchMedia('(pointer: coarse)').matches);
-			if (supportsWakeLock && isTouchDevice) {
-				const acquireWakeLock = async () => {
-					try {
-						wakeLockSentinel = await navigator.wakeLock.request('screen');
-						wakeLockSentinel.addEventListener('release', () => {
-							wakeLockSentinel = null;
-						});
-					} catch {
+			let wakeLockButtonEl: HTMLButtonElement | null = null;
+			const acquireWakeLock = async () => {
+				try {
+					wakeLockSentinel = await navigator.wakeLock.request('screen');
+					wakeLockSentinel.addEventListener('release', () => {
 						wakeLockSentinel = null;
+					});
+				} catch {
+					wakeLockSentinel = null;
+				}
+			};
+			const setWakeLockEnabled = (enabled: boolean) => {
+				if (!supportsWakeLock) return;
+				wakeLockEnabled = enabled;
+				if (wakeLockButtonEl) {
+					wakeLockButtonEl.classList.toggle('active', enabled);
+					wakeLockButtonEl.setAttribute('aria-pressed', String(enabled));
+					wakeLockButtonEl.title = enabled ? 'Allow screen to sleep' : 'Keep screen on';
+				}
+				if (enabled) {
+					if (!wakeLockSentinel) void acquireWakeLock();
+				} else {
+					const sentinel = wakeLockSentinel;
+					wakeLockSentinel = null;
+					if (sentinel) {
+						void sentinel.release().catch(() => {});
 					}
-				};
+				}
+			};
 
+			if (supportsWakeLock) {
+				// The browser drops the lock when the page is hidden; take it back
+				// when the user returns.
 				wakeLockVisibilityHandler = () => {
 					if (wakeLockEnabled && !wakeLockSentinel && document.visibilityState === 'visible') {
 						void acquireWakeLock();
 					}
 				};
 				document.addEventListener('visibilitychange', wakeLockVisibilityHandler);
+			}
 
+			if (supportsWakeLock && isTouchDevice) {
 				const WakeLockControl = L.Control.extend({
 					onAdd: () => {
 						const container = L.DomUtil.create('div', 'leaflet-bar');
@@ -1463,26 +1493,11 @@ locationButton.innerHTML = locationSvg.replace('<svg', '<svg width="18" height="
 							'<svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor">'
 							+ '<path d="M12 2a7 7 0 0 0-4 12.74V17a2 2 0 0 0 2 2h4a2 2 0 0 0 2-2v-2.26A7 7 0 0 0 12 2zm-2 18v1a1 1 0 0 0 1 1h2a1 1 0 0 0 1-1v-1h-4z"/>'
 							+ '</svg>';
+						wakeLockButtonEl = wakeLockButton;
 
 						L.DomEvent.disableClickPropagation(container);
 						L.DomEvent.on(wakeLockButton, 'click', () => {
-							if (!wakeLockEnabled) {
-								wakeLockEnabled = true;
-								wakeLockButton.classList.add('active');
-								wakeLockButton.setAttribute('aria-pressed', 'true');
-								wakeLockButton.title = 'Allow screen to sleep';
-								void acquireWakeLock();
-							} else {
-								wakeLockEnabled = false;
-								wakeLockButton.classList.remove('active');
-								wakeLockButton.setAttribute('aria-pressed', 'false');
-								wakeLockButton.title = 'Keep screen on';
-								const sentinel = wakeLockSentinel;
-								wakeLockSentinel = null;
-								if (sentinel) {
-									void sentinel.release().catch(() => {});
-								}
-							}
+							setWakeLockEnabled(!wakeLockEnabled);
 						});
 
 						return container;
@@ -1494,38 +1509,6 @@ locationButton.innerHTML = locationSvg.replace('<svg', '<svg width="18" height="
 			}
 
 			map.on('baselayerchange', (event: LeafletEvent & { layer: Layer }) => {
-				const currentZoom = map.getZoom();
-				const center = map.getCenter();
-				// Both the GoKartor base layer and the Omaps composite (which now uses
-				// GoKartor tiles as its background) require the GoKartor EPSG:3006 CRS.
-				const nextLayerUsesGoKartorProjection =
-					event.layer === goKartorLayer || event.layer === omapsCompositeLayer;
-				// Allow one extra zoom level (15) when the Omaps layer is active so
-				// high-res orienteering map overlays can render past the GoKartor tile
-				// native max of 14.
-				const nextMaxZoom = event.layer === omapsCompositeLayer ? 15 : 14;
-
-				if (nextLayerUsesGoKartorProjection && !usingGoKartorCrs && goKartorCrs) {
-					const nextZoom = Math.max(6, Math.min(nextMaxZoom, currentZoom - 3));
-					map.options.crs = goKartorCrs;
-					map.setView(center, nextZoom, { animate: false });
-					map.invalidateSize(false);
-					map.setMaxZoom(nextMaxZoom);
-					usingGoKartorCrs = true;
-				} else if (nextLayerUsesGoKartorProjection && usingGoKartorCrs) {
-					// Already in GoKartor CRS — just adjust max zoom for the new layer.
-					map.setMaxZoom(nextMaxZoom);
-				} else if (nextLayerUsesGoKartorProjection && !goKartorCrs) {
-					error = 'GoKartor displayed without projection (Proj4Leaflet not available).';
-				} else if (usingGoKartorCrs && !nextLayerUsesGoKartorProjection) {
-					const nextZoom = Math.max(3, Math.min(19, currentZoom + 3));
-					map.options.crs = defaultCrs;
-					map.setView(center, nextZoom, { animate: false });
-					map.invalidateSize(false);
-					map.setMaxZoom(19);
-					usingGoKartorCrs = false;
-				}
-
 				isOmapsLayerActive = event.layer === omapsCompositeLayer;
 				if (isOmapsLayerActive) {
 					scheduleOmapsOverlayRefresh();
@@ -1534,39 +1517,33 @@ locationButton.innerHTML = locationSvg.replace('<svg', '<svg width="18" height="
 				}
 			});
 
-			// Play checkpoint found sound
-			function playCheckpointSound() {
-				const AudioContextCtor = window.AudioContext || (window as Window & {
-					webkitAudioContext?: typeof AudioContext;
-				}).webkitAudioContext;
-				if (!AudioContextCtor) return;
-
-				// Reuse a single AudioContext across the session. Allocating a new one
-				// per beep leaks both memory and a limited platform resource.
-				if (!sharedAudioContext || sharedAudioContext.state === 'closed') {
-					sharedAudioContext = new AudioContextCtor();
-				}
+			// Play checkpoint sound: two loud beeps for a control, a rising
+			// three-tone chord for the finish. Loud enough to hear while running.
+			function playCheckpointSound(isFinish = false) {
+				primeAudio();
 				const audioContext = sharedAudioContext;
-				if (audioContext.state === 'suspended') {
-					void audioContext.resume().catch(() => {});
-				}
+				if (!audioContext) return;
 				const now = audioContext.currentTime;
+				const tones = isFinish ? [660, 880, 1100] : [1000, 1000];
 
-				// Create a beeping sound
-				const osc = audioContext.createOscillator();
-				const gain = audioContext.createGain();
+				tones.forEach((frequency, i) => {
+					const t = now + i * 0.22;
+					const osc = audioContext.createOscillator();
+					const gain = audioContext.createGain();
+					osc.connect(gain);
+					gain.connect(audioContext.destination);
+					osc.frequency.value = frequency;
+					osc.type = 'square';
+					gain.gain.setValueAtTime(0.0001, t);
+					gain.gain.exponentialRampToValueAtTime(0.5, t + 0.01);
+					gain.gain.exponentialRampToValueAtTime(0.001, t + 0.18);
+					osc.start(t);
+					osc.stop(t + 0.2);
+				});
 
-				osc.connect(gain);
-				gain.connect(audioContext.destination);
-
-				osc.frequency.value = 800;
-				osc.type = 'sine';
-
-				gain.gain.setValueAtTime(0.3, now);
-				gain.gain.exponentialRampToValueAtTime(0.01, now + 0.2);
-
-				osc.start(now);
-				osc.stop(now + 0.2);
+				if ('vibrate' in navigator) {
+					navigator.vibrate(isFinish ? [200, 100, 200, 100, 400] : [250]);
+				}
 			}
 
 			// Draw course on map
@@ -1605,12 +1582,14 @@ locationButton.innerHTML = locationSvg.replace('<svg', '<svg width="18" height="
 					const clippedFrom = L.point(fromPt.x + ux * fromRadius, fromPt.y + uy * fromRadius);
 					const clippedTo = L.point(toPt.x - ux * toRadius, toPt.y - uy * toRadius);
 
+					const legActive = runActive && !runFinished && i === runNextIndex - 1;
+					const legDone = runActive && (runFinished || i < runNextIndex - 1);
 					const segment = L.polyline(
 						[map.layerPointToLatLng(clippedFrom), map.layerPointToLatLng(clippedTo)],
 						{
-							color: '#ec4899',
-							weight: 5,
-							opacity: 0.9,
+							color: legDone ? '#9ca3af' : '#ec4899',
+							weight: legActive ? 7 : 5,
+							opacity: runActive && !legActive ? 0.6 : 0.9,
 							dashArray: '',
 							className: 'course-route'
 						}
@@ -1641,7 +1620,7 @@ locationButton.innerHTML = locationSvg.replace('<svg', '<svg width="18" height="
 					const isFound = foundControls.has(control.index);
 					const marker = L.circleMarker([control.lat, control.lng], {
 						radius: 12,
-						color: '#ec4899',
+						color: isFound ? '#16a34a' : '#ec4899',
 						fillColor: 'transparent',
 						fillOpacity: 0,
 						weight: 3,
@@ -1706,10 +1685,213 @@ locationButton.innerHTML = locationSvg.replace('<svg', '<svg width="18" height="
 				innerCircle.bindPopup('Goal');
 				innerCircle.addTo(map);
 				drawnCourseLayers.push(innerCircle);
+
+				// In run mode, show the punch radius around the next control.
+				if (runActive && !runFinished) {
+					const target = course.route[Math.min(runNextIndex, course.route.length - 1)];
+					const punchZone = L.circle(target, {
+						radius: RUN_CONTROL_RADIUS_M,
+						color: '#ec4899',
+						weight: 1,
+						dashArray: '4 4',
+						fillColor: '#ec4899',
+						fillOpacity: 0.08,
+						interactive: false
+					});
+					punchZone.addTo(map);
+					drawnCourseLayers.push(punchZone);
+				}
 			};
 
 			// Assign drawCourse to outer scope
 			drawCourse = drawCourseImpl;
+
+			// ---------- Run mode ----------
+			let runUserMarker: CircleMarker | null = null;
+			let runAccuracyCircle: Circle | null = null;
+			let runLastPosition: { lat: number; lng: number } | null = null;
+			let runDwellStart: number | null = null;
+			let lastAccuracyM: number | null = null;
+			let runTicker: ReturnType<typeof setInterval> | null = null;
+			let wakeLockWasEnabledBeforeRun = false;
+			// Space kept free at the top (map controls) and bottom (run panel)
+			// so the leg is drawn between them.
+			const RUN_TOP_PAD_PX = 70;
+			const RUN_BOTTOM_PAD_PX = 200;
+
+			const getLegBearing = (from: { lat: number; lng: number }, to: { lat: number; lng: number }) => {
+				const toRad = Math.PI / 180;
+				const phi1 = from.lat * toRad;
+				const phi2 = to.lat * toRad;
+				const dLambda = (to.lng - from.lng) * toRad;
+				const y = Math.sin(dLambda) * Math.cos(phi2);
+				const x =
+					Math.cos(phi1) * Math.sin(phi2) - Math.sin(phi1) * Math.cos(phi2) * Math.cos(dLambda);
+				return ((Math.atan2(y, x) / toRad) + 360) % 360;
+			};
+
+			// Rotate and zoom the map so the previous control is at the bottom of
+			// the screen and the next control at the top.
+			const showCurrentLeg = () => {
+				const course = activeCourse;
+				if (!course) return;
+				const toIdx = Math.min(runNextIndex, course.route.length - 1);
+				const fromIdx = Math.max(0, toIdx - 1);
+				const from = L.latLng(course.route[fromIdx][0], course.route[fromIdx][1]);
+				const to = L.latLng(course.route[toIdx][0], course.route[toIdx][1]);
+
+				map.setBearing(-getLegBearing(from, to));
+
+				const size = map.getSize();
+				const usableHeight = Math.max(120, size.y - RUN_TOP_PAD_PX - RUN_BOTTOM_PAD_PX - 60);
+				const legMeters = Math.max(from.distanceTo(to), 60);
+				const midLat = (from.lat + to.lat) / 2;
+				const metersPerPixel = legMeters / usableHeight;
+				const fitZoom = Math.log2(
+					(40075016.686 * Math.cos((midLat * Math.PI) / 180)) / (256 * metersPerPixel)
+				);
+				const zoom = Math.max(12, Math.min(18, map.getMaxZoom(), Math.floor(fitZoom)));
+				const middle = L.latLng(midLat, (from.lng + to.lng) / 2);
+				map.setView(middle, zoom, { animate: false });
+				// Move the leg up so it sits between the top controls and the run panel.
+				map.panBy([0, (RUN_BOTTOM_PAD_PX - RUN_TOP_PAD_PX) / 2], { animate: false });
+			};
+
+			const updateRunTarget = () => {
+				const course = activeCourse;
+				if (!runActive || runFinished || !course || !runLastPosition) {
+					runDistanceM = null;
+					return;
+				}
+				const target = course.route[Math.min(runNextIndex, course.route.length - 1)];
+				const distance = L.latLng(runLastPosition.lat, runLastPosition.lng).distanceTo(
+					L.latLng(target[0], target[1])
+				);
+				runDistanceM = distance;
+				if (distance <= RUN_CONTROL_RADIUS_M) {
+					if (runDwellStart === null) runDwellStart = Date.now();
+				} else {
+					runDwellStart = null;
+					runDwellMs = 0;
+				}
+			};
+
+			const punchControl = () => {
+				const course = activeCourse;
+				if (!runActive || runFinished || !course) return;
+				const index = runNextIndex;
+				const isFinish = index >= course.route.length - 1;
+				foundControls.add(index);
+				runDwellStart = null;
+				runDwellMs = 0;
+				playCheckpointSound(isFinish);
+				if (isFinish) {
+					runFinished = true;
+					runDistanceM = null;
+				} else {
+					runNextIndex = index + 1;
+				}
+				drawCourse(course);
+				if (!isFinish) {
+					showCurrentLeg();
+					updateRunTarget();
+				}
+			};
+			punchCurrentControl = punchControl;
+
+			const handleRunPosition = (lat: number, lng: number, accuracy: number) => {
+				if (!runActive) return;
+				runLastPosition = { lat, lng };
+				runAccuracyM = accuracy;
+				const latLng = L.latLng(lat, lng);
+				if (!runUserMarker) {
+					runUserMarker = L.circleMarker(latLng, {
+						radius: 8,
+						color: '#1d4ed8',
+						fillColor: '#3b82f6',
+						fillOpacity: 0.9,
+						weight: 2,
+						interactive: false
+					}).addTo(map);
+				} else {
+					runUserMarker.setLatLng(latLng);
+				}
+				if (!runAccuracyCircle) {
+					runAccuracyCircle = L.circle(latLng, {
+						radius: accuracy,
+						color: '#60a5fa',
+						fillColor: '#93c5fd',
+						fillOpacity: 0.15,
+						weight: 1,
+						interactive: false
+					}).addTo(map);
+				} else {
+					runAccuracyCircle.setLatLng(latLng);
+					runAccuracyCircle.setRadius(accuracy);
+				}
+				updateRunTarget();
+			};
+
+			startRun = () => {
+				const course = activeCourse;
+				if (!course) return;
+				primeAudio();
+				rejectControlEdit();
+				// Follow mode keeps re-centring on the user, which would fight the
+				// leg view, so turn it off while running.
+				stopLocationWatch();
+				runActive = true;
+				runFinished = false;
+				// The runner is standing at the start when pressing start.
+				foundControls.clear();
+				foundControls.add(0);
+				runNextIndex = 1;
+				runDwellStart = null;
+				runDwellMs = 0;
+				runAccuracyM = userPosition ? lastAccuracyM : null;
+				runLastPosition = userPosition;
+				if (runLastPosition && lastAccuracyM !== null) {
+					handleRunPosition(runLastPosition.lat, runLastPosition.lng, lastAccuracyM);
+				}
+				wakeLockWasEnabledBeforeRun = wakeLockEnabled;
+				setWakeLockEnabled(true);
+				if (runTicker) clearInterval(runTicker);
+				runTicker = setInterval(() => {
+					if (runDwellStart === null) return;
+					runDwellMs = Date.now() - runDwellStart;
+					if (runDwellMs >= RUN_DWELL_MS) {
+						punchControl();
+					}
+				}, 200);
+				drawCourse(course);
+				showCurrentLeg();
+				updateRunTarget();
+				error = null;
+			};
+
+			stopRun = () => {
+				runActive = false;
+				runFinished = false;
+				runDwellStart = null;
+				runDwellMs = 0;
+				runDistanceM = null;
+				if (runTicker) {
+					clearInterval(runTicker);
+					runTicker = null;
+				}
+				for (const layer of [runUserMarker, runAccuracyCircle]) {
+					if (layer && map.hasLayer(layer)) map.removeLayer(layer);
+				}
+				runUserMarker = null;
+				runAccuracyCircle = null;
+				map.setBearing(0);
+				if (!wakeLockWasEnabledBeforeRun) setWakeLockEnabled(false);
+				if (activeCourse) drawCourse(activeCourse);
+			};
+			stopRunTicker = () => {
+				if (runTicker) clearInterval(runTicker);
+				runTicker = null;
+			};
 
 			// Redraw the course only when the zoom level changes. Route segments are
 			// clipped against marker borders using layer-point math, which is
@@ -1760,59 +1942,16 @@ locationButton.innerHTML = locationSvg.replace('<svg', '<svg width="18" height="
 							updateTrailVisualization(recordedTrail);
 						}
 
-						// Check proximity to controls (from original setupLocationTracking)
-						const currentCourse = activeCourse;
-						const currentPosition = userPosition;
-						if (!currentCourse || !currentPosition) return;
-
-						// Check start point
+						// Run mode: auto-punch when inside the control circle long enough.
+						lastAccuracyM = position.coords.accuracy;
+						// A fix arrived, so drop any earlier "position not found" error.
 						if (
-							!foundControls.has(0) &&
-							isNearControl(
-								currentPosition.lat,
-								currentPosition.lng,
-								currentCourse.startPoint.lat,
-								currentCourse.startPoint.lng,
-								20
-							)
+							error === 'Your position could not be found. Check location settings and try again.'
+							|| error === 'Could not fetch your position right now.'
 						) {
-							foundControls.add(0);
-							playCheckpointSound();
+							error = null;
 						}
-
-						// Check controls
-						for (const control of currentCourse.controls) {
-							if (
-								!foundControls.has(control.index) &&
-								isNearControl(
-									currentPosition.lat,
-									currentPosition.lng,
-									control.lat,
-									control.lng,
-									20
-								)
-							) {
-								foundControls.add(control.index);
-								playCheckpointSound();
-							}
-						}
-
-						// Check goal
-						const goalIndex = currentCourse.goalPoint.index;
-						if (
-							!foundControls.has(goalIndex) &&
-							isNearControl(
-								currentPosition.lat,
-								currentPosition.lng,
-								currentCourse.goalPoint.lat,
-								currentCourse.goalPoint.lng,
-								20
-							)
-						) {
-							foundControls.add(goalIndex);
-							playCheckpointSound();
-							error = 'Course completed! 🎉';
-						}
+						handleRunPosition(latitude, longitude, position.coords.accuracy);
 					},
 					(locationError) => {
 						const message =
@@ -1839,6 +1978,7 @@ locationButton.innerHTML = locationSvg.replace('<svg', '<svg width="18" height="
 		void initializeMap();
 
 		return () => {
+			stopRunTicker();
 			if (wakeLockVisibilityHandler) {
 				document.removeEventListener('visibilitychange', wakeLockVisibilityHandler);
 				wakeLockVisibilityHandler = null;
@@ -1898,24 +2038,109 @@ locationButton.innerHTML = locationSvg.replace('<svg', '<svg width="18" height="
 		</button>
 	</div>
 {/if}
-{#if gpxDownloadUrl && !isRecordingTrail}
-	<div class="absolute bottom-4 left-1/2 z-[1000] -translate-x-1/2 rounded-lg bg-white/95 px-4 py-2 shadow-lg backdrop-blur-sm">
-		<a
-			href={gpxDownloadUrl}
-			download={gpxDownloadName}
-			class="text-sm font-semibold text-blue-700 underline decoration-2 underline-offset-2 hover:text-blue-800"
-		>
-			Download GPX trail
-		</a>
+{#if !runActive && !pendingControlEdit && (activeCourse || (gpxDownloadUrl && !isRecordingTrail))}
+	<div class="run-bottom absolute left-1/2 z-[1000] flex -translate-x-1/2 flex-col items-center gap-2">
+		{#if activeCourse}
+			<button
+				type="button"
+				onclick={() => startRun()}
+				class="rounded-full bg-pink-600 px-8 py-3 text-lg font-bold text-white shadow-lg hover:bg-pink-700"
+			>
+				▶ Start run
+			</button>
+		{/if}
+		{#if gpxDownloadUrl && !isRecordingTrail}
+			<div class="rounded-lg bg-white/95 px-4 py-2 shadow-lg backdrop-blur-sm">
+				<a
+					href={gpxDownloadUrl}
+					download={gpxDownloadName}
+					class="text-sm font-semibold text-blue-700 underline decoration-2 underline-offset-2 hover:text-blue-800"
+				>
+					Download GPX trail
+				</a>
+			</div>
+		{/if}
+	</div>
+{/if}
+{#if runActive && activeCourse}
+	{@const lastIndex = activeCourse.route.length - 1}
+	{@const targetLabel =
+		runNextIndex >= lastIndex ? 'Finish' : `Control ${runNextIndex} / ${lastIndex - 1}`}
+	<div class="run-panel absolute inset-x-0 bottom-0 z-[1001] bg-white/95 px-4 pt-3 shadow-2xl backdrop-blur-sm">
+		{#if runFinished}
+			<p class="text-center text-2xl font-bold text-green-700">Course completed! 🎉</p>
+			<button
+				type="button"
+				onclick={() => stopRun()}
+				class="mt-3 w-full rounded-xl bg-gray-800 py-4 text-lg font-bold text-white"
+			>
+				Close
+			</button>
+		{:else}
+			<div class="flex items-baseline justify-between gap-2">
+				<span class="text-xl font-bold text-gray-900">Next: {targetLabel}</span>
+				<span class="text-3xl font-bold tabular-nums text-gray-900">
+					{runDistanceM === null ? '–' : `${Math.round(runDistanceM)} m`}
+				</span>
+			</div>
+			<div class="mt-1 flex items-center justify-between text-sm">
+				<span
+					class={runAccuracyM !== null && runAccuracyM > RUN_CONTROL_RADIUS_M
+						? 'font-semibold text-red-600'
+						: 'text-gray-600'}
+				>
+					{runAccuracyM === null ? 'Waiting for GPS…' : `GPS ±${Math.round(runAccuracyM)} m`}
+				</span>
+				{#if runDwellMs > 0}
+					<span class="font-semibold text-pink-700">In the control circle…</span>
+				{/if}
+			</div>
+			<div class="mt-2 h-2 overflow-hidden rounded-full bg-gray-200">
+				<div
+					class="h-full bg-pink-600 transition-[width] duration-200"
+					style={`width: ${Math.min(100, (runDwellMs / RUN_DWELL_MS) * 100)}%`}
+				></div>
+			</div>
+			<div class="mt-3 flex gap-2">
+				<button
+					type="button"
+					onclick={() => punchCurrentControl()}
+					class="flex-1 rounded-xl bg-pink-600 py-4 text-lg font-bold text-white active:bg-pink-800"
+				>
+					Punch {runNextIndex >= lastIndex ? 'finish' : `control ${runNextIndex}`}
+				</button>
+				<button
+					type="button"
+					onclick={() => {
+						if (confirm('End the run?')) stopRun();
+					}}
+					class="rounded-xl bg-gray-200 px-5 text-base font-semibold text-gray-800"
+				>
+					End
+				</button>
+			</div>
+		{/if}
 	</div>
 {/if}
 {#if error}
-	<div class="absolute bottom-4 left-4 rounded-lg bg-red-600 px-4 py-2 text-white shadow-lg">
+	<div
+		class={`absolute z-[1002] rounded-lg bg-red-600 px-4 py-2 text-white shadow-lg ${
+			runActive ? 'top-4 left-1/2 -translate-x-1/2' : 'bottom-4 left-4'
+		}`}
+	>
 		{error}
 	</div>
 {/if}
 
 <style>
+	.run-bottom {
+		bottom: max(1.5rem, env(safe-area-inset-bottom));
+	}
+
+	.run-panel {
+		padding-bottom: max(1rem, env(safe-area-inset-bottom));
+	}
+
 	:global(html),
 	:global(body) {
 		margin: 0;

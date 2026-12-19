@@ -1,10 +1,11 @@
-import type L from 'leaflet';
+import { loadControlCandidates, type ControlCandidate } from '$lib/osmCandidates';
 
 export interface ControlPoint {
 	lat: number;
 	lng: number;
 	name: string;
 	index: number;
+	kind?: 'junction' | 'forest';
 }
 
 export interface OrienteeringCourse {
@@ -13,117 +14,6 @@ export interface OrienteeringCourse {
 	goalPoint: ControlPoint;
 	totalDistance: number;
 	route: [number, number][];
-}
-
-/**
- * Detect if a pixel color is olive green (private areas on GoKartor)
- * Olive green is roughly RGB(128-140, 136-145, 64-96)
- */
-function isOliveGreen(r: number, g: number, b: number): boolean {
-	return r >= 110 && r <= 150 && g >= 120 && g <= 160 && b >= 50 && b <= 100;
-}
-
-/**
- * Detect if a pixel color is blue (water/sea areas)
- * Blue is roughly RGB(0-150, 100-200, 200-255)
- */
-function isBlue(r: number, g: number, b: number): boolean {
-	return r <= 150 && g >= 100 && g <= 200 && b >= 200;
-}
-
-/**
- * Detect if a pixel color is brown (contours/earth features)
- * Brown is roughly RGB(110-190, 70-140, 20-90)
- */
-function isBrown(r: number, g: number, b: number): boolean {
-	return r >= 110 && r <= 190 && g >= 70 && g <= 140 && b >= 20 && b <= 90;
-}
-
-/**
- * Detect if a pixel color is pink (course overlays/symbols)
- * Pink is roughly RGB(180-255, 60-180, 120-255)
- */
-function isPink(r: number, g: number, b: number): boolean {
-	return r >= 180 && r <= 255 && g >= 60 && g <= 180 && b >= 120 && b <= 255;
-}
-
-/**
- * Detect if a pixel color is turquoise/cyan
- * Turquoise is roughly RGB(40-140, 130-255, 130-255)
- */
-function isTurquoise(r: number, g: number, b: number): boolean {
-	return r >= 40 && r <= 140 && g >= 130 && g <= 255 && b >= 130 && b <= 255;
-}
-
-/**
- * Detect if a pixel color is black (buildings/houses)
- */
-function isBlack(r: number, g: number, b: number): boolean {
-	// Treat very dark gray as black too, since map symbols/buildings are not pure #000
-	const isVeryDark = r < 90 && g < 90 && b < 90;
-	const lowBrightness = r + g + b < 210;
-	return isVeryDark && lowBrightness;
-}
-/**
- * Check if a location is valid (not olive green, not black houses in olive areas)
- * Uses the map canvas to sample pixel colors
- */
-function isValidLocation(
-	map: L.Map,
-	lat: number,
-	lng: number,
-	sampleSize: number = 3
-): boolean {
-	try {
-		const point = map.latLngToContainerPoint([lat, lng]);
-		const canvas = (map.getPane('tilePane') as HTMLElement).querySelector('canvas');
-
-		if (!canvas || !(canvas instanceof HTMLCanvasElement)) {
-			// If canvas not available, assume location is valid
-			return true;
-		}
-
-		const ctx = canvas.getContext('2d');
-		if (!ctx) return true;
-
-		// Sample a small area around the point
-		const imageData = ctx.getImageData(
-			Math.max(0, point.x - sampleSize),
-			Math.max(0, point.y - sampleSize),
-			sampleSize * 2,
-			sampleSize * 2
-		);
-
-		const data = imageData.data;
-
-		// Check if any sampled pixels are olive green, blue, brown, or black
-		for (let i = 0; i < data.length; i += 4) {
-			const r = data[i];
-			const g = data[i + 1];
-			const b = data[i + 2];
-			const a = data[i + 3];
-
-			if (a > 200) {
-				// Only check non-transparent pixels
-				if (
-					isOliveGreen(r, g, b) ||
-					isBlack(r, g, b) ||
-					isBlue(r, g, b) ||
-					isBrown(r, g, b) ||
-					isPink(r, g, b) ||
-					isTurquoise(r, g, b)
-				) {
-					return false;
-				}
-			}
-		}
-
-		return true;
-	} catch (err) {
-		// If color detection fails, assume location is valid
-		console.warn('Color detection failed, assuming location is valid', err);
-		return true;
-	}
 }
 
 /**
@@ -141,28 +31,6 @@ function getDistance(lat1: number, lng1: number, lat2: number, lng2: number): nu
 			Math.sin(dLng / 2);
 	const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
 	return R * c;
-}
-
-/**
- * Generate a random point within a specified distance from a center point
- */
-function generateRandomPoint(
-	centerLat: number,
-	centerLng: number,
-	maxDistanceMeters: number
-): [number, number] {
-	const earthRadius = 6371000; // meters
-	const angle = Math.random() * 2 * Math.PI;
-	const distance = Math.random() * maxDistanceMeters;
-
-	const lat =
-		centerLat + (Math.cos(angle) * distance) / earthRadius * (180 / Math.PI);
-	const lng =
-		centerLng +
-		(Math.sin(angle) * distance) / (earthRadius * Math.cos((centerLat * Math.PI) / 180)) *
-			(180 / Math.PI);
-
-	return [lat, lng];
 }
 
 function getOrientation(
@@ -228,112 +96,119 @@ function createsRouteOverlap(
 }
 
 /**
- * Generate an orienteering course with specified parameters
+ * Generate an orienteering course that starts and finishes at the user's
+ * position. Controls are only placed on public street/path junctions or deep
+ * inside forests (from OpenStreetMap), never on random points that could be
+ * private land.
  */
-export function generateCourse(
-	map: L.Map,
+export async function generateCourse(
 	userLat: number,
 	userLng: number,
 	distanceKm: number,
 	numControls: number
-): OrienteeringCourse {
-	const controlPoints: ControlPoint[] = [];
-	const maxDistanceMeters = (distanceKm * 1000) / (numControls + 1); // Distribute distance across all legs
+): Promise<OrienteeringCourse> {
+	const totalMeters = distanceKm * 1000;
+	const targetLeg = totalMeters / (numControls + 1);
+	// A loop of this length rarely goes further from home than ~40% of it.
+	const searchRadius = Math.min(8000, Math.max(800, totalMeters * 0.45 + 200));
 
-	let attempts = 0;
-	const maxAttempts = 100;
-
-	// Generate start point (50m from user location)
-	let startLat = userLat;
-	let startLng = userLng;
-	let startAttempts = 0;
-	while (startAttempts < 20) {
-		[startLat, startLng] = generateRandomPoint(userLat, userLng, 50);
-		if (isValidLocation(map, startLat, startLng)) break;
-		startAttempts++;
+	const candidates = await loadControlCandidates(userLat, userLng, searchRadius);
+	if (candidates.length < numControls) {
+		throw new Error(
+			'Not enough public streets, paths or forest nearby for this course. Try fewer controls or a longer distance.'
+		);
 	}
 
-	const startPoint: ControlPoint = {
-		lat: startLat,
-		lng: startLng,
-		name: 'Start',
-		index: 0
+	const start: [number, number] = [userLat, userLng];
+	const minLeg = Math.max(80, targetLeg * 0.5);
+	const maxLeg = Math.max(minLeg + 100, targetLeg * 1.6);
+	const minSpacing = Math.min(150, targetLeg * 0.6);
+
+	const tryBuild = (): ControlCandidate[] | null => {
+		const chosen: ControlCandidate[] = [];
+		let current = start;
+		for (let i = 0; i < numControls; i++) {
+			const legsLeft = numControls - i; // legs after this control, incl. finish
+			const routePoints: [number, number][] = [
+				start,
+				...chosen.map((c) => [c.lat, c.lng] as [number, number])
+			];
+			const options = candidates.filter((candidate) => {
+				const legLength = getDistance(current[0], current[1], candidate.lat, candidate.lng);
+				if (legLength < minLeg || legLength > maxLeg) return false;
+				// Must still be able to get home in the remaining legs.
+				const toHome = getDistance(candidate.lat, candidate.lng, start[0], start[1]);
+				if (toHome > targetLeg * legsLeft * 1.1) return false;
+				// Last control should not be right next to the finish.
+				if (legsLeft === 1 && toHome < minLeg) return false;
+				if (getDistance(candidate.lat, candidate.lng, start[0], start[1]) < minSpacing) return false;
+				if (
+					chosen.some((c) => getDistance(c.lat, c.lng, candidate.lat, candidate.lng) < minSpacing)
+				) {
+					return false;
+				}
+				return !createsRouteOverlap(routePoints, [candidate.lat, candidate.lng]);
+			});
+			if (options.length === 0) return null;
+			// Prefer legs close to the target length, with some randomness.
+			const scored = options
+				.map((candidate) => ({
+					candidate,
+					score:
+						Math.abs(getDistance(current[0], current[1], candidate.lat, candidate.lng) - targetLeg) +
+						Math.random() * targetLeg * 0.6
+				}))
+				.sort((a, b) => a.score - b.score);
+			const pick = scored[Math.floor(Math.random() * Math.min(5, scored.length))].candidate;
+			chosen.push(pick);
+			current = [pick.lat, pick.lng];
+		}
+		// The way back to the finish must not cross the course either.
+		// (Skip the first leg, which shares the start point with the last leg.)
+		const routePoints: [number, number][] = [start, ...chosen.map((c) => [c.lat, c.lng] as [number, number])];
+		const last = routePoints[routePoints.length - 1];
+		for (let i = 1; i < routePoints.length - 2; i++) {
+			if (segmentsIntersect(routePoints[i], routePoints[i + 1], last, start)) return null;
+		}
+		return chosen;
 	};
 
-	// Generate control points
-	let currentLat = startLat;
-	let currentLng = startLng;
-
-	const MIN_CONTROL_DISTANCE = 300; // Minimum 300 meters between controls
-
-	for (let i = 0; i < numControls && attempts < maxAttempts; i++) {
-		let foundValid = false;
-		for (let attempt = 0; attempt < 20; attempt++) {
-			const [nextLat, nextLng] = generateRandomPoint(currentLat, currentLng, maxDistanceMeters);
-			const candidatePoint: [number, number] = [nextLat, nextLng];
-			const routePoints: [number, number][] = [
-				[startPoint.lat, startPoint.lng],
-				...controlPoints.map((control) => [control.lat, control.lng] as [number, number])
-			];
-
-			// Check if distance is at least 300 meters
-			const distance = getDistance(currentLat, currentLng, nextLat, nextLng);
-			if (
-				distance >= MIN_CONTROL_DISTANCE &&
-				isValidLocation(map, nextLat, nextLng) &&
-				!createsRouteOverlap(routePoints, candidatePoint)
-			) {
-				controlPoints.push({
-					lat: nextLat,
-					lng: nextLng,
-					name: `Control ${i + 1}`,
-					index: i + 1
-				});
-				currentLat = nextLat;
-				currentLng = nextLng;
-				foundValid = true;
-				break;
-			}
-		}
-
-		if (!foundValid && attempts < maxAttempts - 1) {
-			attempts++;
-			i--; // Retry this control
-			continue;
-		}
-
-		attempts++;
+	let chosen: ControlCandidate[] | null = null;
+	for (let attempt = 0; attempt < 200 && !chosen; attempt++) {
+		chosen = tryBuild();
+	}
+	if (!chosen) {
+		throw new Error(
+			'Could not fit a course on public streets, paths or forest here. Try other settings.'
+		);
 	}
 
-	// Goal point is at the user's GPS location
+	const startPoint: ControlPoint = { lat: userLat, lng: userLng, name: 'Start', index: 0 };
+	const controls: ControlPoint[] = chosen.map((candidate, i) => ({
+		lat: candidate.lat,
+		lng: candidate.lng,
+		name: `Control ${i + 1}`,
+		index: i + 1,
+		kind: candidate.kind
+	}));
 	const goalPoint: ControlPoint = {
 		lat: userLat,
 		lng: userLng,
 		name: 'Goal',
-		index: numControls + 1
+		index: controls.length + 1
 	};
 
-	// Calculate total distance
+	const route: [number, number][] = [
+		[startPoint.lat, startPoint.lng],
+		...controls.map((c) => [c.lat, c.lng] as [number, number]),
+		[goalPoint.lat, goalPoint.lng]
+	];
 	let totalDistance = 0;
-	const route: [number, number][] = [[startPoint.lat, startPoint.lng]];
-
-	for (const control of controlPoints) {
-		const dist = getDistance(route[route.length - 1][0], route[route.length - 1][1], control.lat, control.lng);
-		totalDistance += dist;
-		route.push([control.lat, control.lng]);
+	for (let i = 0; i < route.length - 1; i++) {
+		totalDistance += getDistance(route[i][0], route[i][1], route[i + 1][0], route[i + 1][1]);
 	}
 
-	const finalDist = getDistance(route[route.length - 1][0], route[route.length - 1][1], goalPoint.lat, goalPoint.lng);
-	totalDistance += finalDist;
-	route.push([goalPoint.lat, goalPoint.lng]);
-
-	return {
-		startPoint,
-		controls: controlPoints,
-		goalPoint,
-		totalDistance,
-		route
-	};
+	return { startPoint, controls, goalPoint, totalDistance, route };
 }
 
 /**
