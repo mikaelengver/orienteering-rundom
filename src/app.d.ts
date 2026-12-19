@@ -10,6 +10,5 @@ declare global {
 	}
 }
 
-declare module 'proj4leaflet';
 
 export {};

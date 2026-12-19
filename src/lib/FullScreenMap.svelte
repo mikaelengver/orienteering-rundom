@@ -83,11 +83,6 @@
 			attribution: '&copy; OpenStreetMap contributors | &copy; CyclOSM',
 			name: 'CyclOSM'
 		},
-		gokartor: {
-			url: 'https://kartor.gokartor.se/topo/{z}/{y}/{x}.png',
-			attribution: '&copy; GoKartor AB',
-			name: 'GoKartor'
-		},
 		stockholmGra: {
 			url: 'https://kartor.stockholm.se/bios/wms/app/baggis/web/WMS_STHLM_STOCKHOLMSKARTA_GRA',
 			attribution: 'Kartbakgrund: Stockholms stad (WMS)',
@@ -99,9 +94,9 @@
 	const LOCATION_TIMEOUT_MS = 10000;
 	const TRAIL_LOG_INTERVAL_MS = 3000; // Log position every 3 seconds
 	const OMAPS_REFRESH_DEBOUNCE_MS = 160;
-	// High-res Omaps overlays kick in at zoom 14 because the GoKartor background
-	// (used under the Omaps layer) tops out at native zoom 14 in EPSG:3006.
-	const OMAPS_HIGHRES_MIN_ZOOM = 14;
+	// High-res Omaps overlays kick in at zoom 17 (Web Mercator), roughly the
+	// scale where the low-res preview images start to look blurry.
+	const OMAPS_HIGHRES_MIN_ZOOM = 17;
 	const OMAPS_MAX_VISIBLE_OVERLAYS = 12;
 	const OMAPS_LOWRES_OPACITY = 0.5;
 	const OMAPS_HIGHRES_OPACITY = 1;
@@ -707,45 +702,6 @@ ${trkpts}
 				error = 'Drag control and confirm with Accept or Reject.';
 			};
 
-			// Import proj4 and proj4leaflet
-			const proj4Module = await import('proj4');
-			const proj4 = proj4Module.default;
-
-			// Set globals for proj4leaflet
-			const projWindow = window as Window & { L?: typeof L; proj4?: typeof proj4 };
-			projWindow.L = L;
-			projWindow.proj4 = proj4;
-
-			// Import proj4leaflet
-			await import('proj4leaflet');
-
-			// Get the extended L with Proj
-			const LWithProj = L as typeof L & {
-				Proj?: {
-					CRS: new (
-						code: string,
-						proj4def: string,
-						options: { resolutions: number[]; origin: [number, number] }
-					) => LeafletMap['options']['crs'];
-				};
-			};
-
-			// Create GoKartor CRS if proj4leaflet is available
-			let goKartorCrs = null;
-			if (LWithProj.Proj) {
-				goKartorCrs = new LWithProj.Proj.CRS(
-					'EPSG:3006',
-					'+proj=utm +zone=33 +ellps=GRS80 +towgs84=0,0,0,0,0,0,0 +units=m +no_defs',
-					{
-						resolutions: [16384, 8192, 4096, 2048, 1024, 512, 256, 128, 64, 32, 16, 8, 4, 2, 1, 0.5],
-						origin: [265000, 7680000]
-					}
-				);
-			}
-
-			const defaultCrs = L.CRS.EPSG3857;
-			const initialCrs = goKartorCrs ?? defaultCrs;
-			const initialMaxZoom = goKartorCrs ? 15 : 19;
 			let isOmapsLayerActive = false;
 			let omapsPolygons: OMapsPolygon[] | null = null;
 			let omapsPolygonsRequest: Promise<OMapsPolygon[]> | null = null;
@@ -761,17 +717,11 @@ ${trkpts}
 			map = L.map(mapContainer, {
 				zoomControl: true,
 				minZoom: 4,
-				maxZoom: initialMaxZoom,
-				crs: initialCrs,
+				maxZoom: 19,
 				zoomAnimation: false,
 				markerZoomAnimation: false
-			}).setView([59.2754, 17.9819], 12);
+			}).setView([59.2754, 17.9819], 15);
 			isMapReady = true;
-
-			let usingGoKartorCrs = !!goKartorCrs;
-			if (usingGoKartorCrs) {
-				map.setMaxZoom(14);
-			}
 
 			map.whenReady(() => {
 				map.invalidateSize();
@@ -788,20 +738,10 @@ ${trkpts}
 				maxZoom: 19
 			});
 
-			const goKartorLayer = L.tileLayer(MAP_CONFIGS.gokartor.url, {
-				attribution: MAP_CONFIGS.gokartor.attribution,
-				maxZoom: 14
-			});
-
-			// Use GoKartor tiles as the background for the Omaps composite layer.
-			// Requires the GoKartor (EPSG:3006) CRS to be active so tiles align — the
-			// baselayerchange handler below switches the map CRS accordingly. We allow
-			// scaling tiles one zoom level beyond native (maxNativeZoom 14 → maxZoom 15)
-			// so high-res Omaps overlays still render crisply at zoom 15.
-			const omapsBackgroundLayer = L.tileLayer(MAP_CONFIGS.gokartor.url, {
-				attribution: MAP_CONFIGS.gokartor.attribution,
-				maxNativeZoom: 14,
-				maxZoom: 15
+			// OpenStreetMap tiles as the background for the Omaps composite layer.
+			const omapsBackgroundLayer = L.tileLayer(MAP_CONFIGS.osm.url, {
+				attribution: MAP_CONFIGS.osm.attribution,
+				maxZoom: 19
 			});
 			const omapsOverlayGroup = L.layerGroup();
 			const omapsCompositeLayer = L.layerGroup([omapsBackgroundLayer, omapsOverlayGroup]);
@@ -814,8 +754,8 @@ ${trkpts}
 				maxZoom: 19
 			});
 
-			// Add GoKartor as default layer
-			goKartorLayer.addTo(map);
+			// Add OpenStreetMap as default layer
+			osmLayer.addTo(map);
 			map.invalidateSize();
 
 			const clearOmapsOverlays = () => {
@@ -1188,9 +1128,8 @@ ${trkpts}
 
 			// Create layer control
 			const baseLayers = {
-				GoKartor: goKartorLayer,
-				Omaps: omapsCompositeLayer,
 				OpenStreetMap: osmLayer,
+				Omaps: omapsCompositeLayer,
 				CyclOSM: cyclosmLayer,
 				Stockholm: stockholmLayer
 			};
@@ -1494,38 +1433,6 @@ locationButton.innerHTML = locationSvg.replace('<svg', '<svg width="18" height="
 			}
 
 			map.on('baselayerchange', (event: LeafletEvent & { layer: Layer }) => {
-				const currentZoom = map.getZoom();
-				const center = map.getCenter();
-				// Both the GoKartor base layer and the Omaps composite (which now uses
-				// GoKartor tiles as its background) require the GoKartor EPSG:3006 CRS.
-				const nextLayerUsesGoKartorProjection =
-					event.layer === goKartorLayer || event.layer === omapsCompositeLayer;
-				// Allow one extra zoom level (15) when the Omaps layer is active so
-				// high-res orienteering map overlays can render past the GoKartor tile
-				// native max of 14.
-				const nextMaxZoom = event.layer === omapsCompositeLayer ? 15 : 14;
-
-				if (nextLayerUsesGoKartorProjection && !usingGoKartorCrs && goKartorCrs) {
-					const nextZoom = Math.max(6, Math.min(nextMaxZoom, currentZoom - 3));
-					map.options.crs = goKartorCrs;
-					map.setView(center, nextZoom, { animate: false });
-					map.invalidateSize(false);
-					map.setMaxZoom(nextMaxZoom);
-					usingGoKartorCrs = true;
-				} else if (nextLayerUsesGoKartorProjection && usingGoKartorCrs) {
-					// Already in GoKartor CRS — just adjust max zoom for the new layer.
-					map.setMaxZoom(nextMaxZoom);
-				} else if (nextLayerUsesGoKartorProjection && !goKartorCrs) {
-					error = 'GoKartor displayed without projection (Proj4Leaflet not available).';
-				} else if (usingGoKartorCrs && !nextLayerUsesGoKartorProjection) {
-					const nextZoom = Math.max(3, Math.min(19, currentZoom + 3));
-					map.options.crs = defaultCrs;
-					map.setView(center, nextZoom, { animate: false });
-					map.invalidateSize(false);
-					map.setMaxZoom(19);
-					usingGoKartorCrs = false;
-				}
-
 				isOmapsLayerActive = event.layer === omapsCompositeLayer;
 				if (isOmapsLayerActive) {
 					scheduleOmapsOverlayRefresh();

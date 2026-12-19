@@ -16,7 +16,7 @@ export interface OrienteeringCourse {
 }
 
 /**
- * Detect if a pixel color is olive green (private areas on GoKartor)
+ * Detect if a pixel color is olive green (private areas on the base map)
  * Olive green is roughly RGB(128-140, 136-145, 64-96)
  */
 function isOliveGreen(r: number, g: number, b: number): boolean {
