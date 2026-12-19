@@ -329,7 +329,9 @@
 
 		try {
 			if (runActive) stopRun();
-			activeCourse = generateCourse(map, position.lat, position.lng, kilometers, controls);
+			error = 'Finding streets, paths and forest nearby…';
+			const course = await generateCourse(position.lat, position.lng, kilometers, controls);
+			activeCourse = course;
 			foundControls = new SvelteSet<number>();
 			drawCourse(activeCourse);
 			updateCourseInUrl(activeCourse);
