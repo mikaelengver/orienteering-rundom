@@ -84,6 +84,39 @@
 	let stopRun = $state<() => void>(() => {});
 	let punchCurrentControl = $state<() => void>(() => {});
 
+	// Manual punch: the button must be held for the same 3 s as the GPS dwell,
+	// so a stray tap in a pocket or on the run can't punch by mistake.
+	const MANUAL_PUNCH_HOLD_MS = 3000;
+	let manualHoldMs = $state(0);
+	let manualHoldStart: number | null = null;
+	let manualHoldFrame: number | null = null;
+
+	function cancelManualHold() {
+		manualHoldStart = null;
+		manualHoldMs = 0;
+		if (manualHoldFrame !== null) {
+			cancelAnimationFrame(manualHoldFrame);
+			manualHoldFrame = null;
+		}
+	}
+
+	function startManualHold(event: PointerEvent) {
+		event.preventDefault();
+		cancelManualHold();
+		manualHoldStart = performance.now();
+		const tick = () => {
+			if (manualHoldStart === null) return;
+			manualHoldMs = performance.now() - manualHoldStart;
+			if (manualHoldMs >= MANUAL_PUNCH_HOLD_MS) {
+				cancelManualHold();
+				punchCurrentControl();
+				return;
+			}
+			manualHoldFrame = requestAnimationFrame(tick);
+		};
+		manualHoldFrame = requestAnimationFrame(tick);
+	}
+
 
 	const MAP_CONFIGS = {
 		osm: {
@@ -766,7 +799,10 @@ ${trkpts}
 				error = 'Drag control and confirm with Accept or Reject.';
 			};
 
-			let isOmapsLayerActive = false;
+			let isOmapsLayerActive = true;
+			// Maps whose high-res image has finished downloading. Once loaded they
+			// stay high-res and fully opaque at every zoom level.
+			const omapsHighResLoaded = new SvelteSet<number>();
 			let omapsPolygons: OMapsPolygon[] | null = null;
 			let omapsPolygonsRequest: Promise<OMapsPolygon[]> | null = null;
 			let omapsPolygonShapes: Map<number, Array<[number, number]>> | null = null;
@@ -822,8 +858,8 @@ ${trkpts}
 				maxZoom: 19
 			});
 
-			// Stockholm city map is the default background layer
-			stockholmLayer.addTo(map);
+			// Omaps (orienteering maps over OpenStreetMap) is the default background.
+			omapsCompositeLayer.addTo(map);
 			map.invalidateSize();
 
 			const clearOmapsOverlays = () => {
@@ -1048,13 +1084,15 @@ ${trkpts}
 						.sort((a, b) => a.area - b.area)
 						.slice(0, OMAPS_MAX_VISIBLE_OVERLAYS);
 
-					const useHighRes = zoom >= OMAPS_HIGHRES_MIN_ZOOM;
+					const zoomHighRes = zoom >= OMAPS_HIGHRES_MIN_ZOOM;
+					const wantsHighRes = (id: number) => zoomHighRes || omapsHighResLoaded.has(id);
+					const useHighRes = visiblePolygons.some((polygon) => wantsHighRes(polygon.id));
 					const detailsById: Record<number, OMapsMapDetail | null> = {};
 					let polygonShapesById: Map<number, Array<[number, number]>> | null = null;
 					if (useHighRes) {
 						const [, shapes] = await Promise.all([
 							Promise.all(
-								visiblePolygons.map(async (polygon) => {
+								visiblePolygons.filter((polygon) => wantsHighRes(polygon.id)).map(async (polygon) => {
 									detailsById[polygon.id] = await loadOmapsMapDetail(polygon.id);
 								})
 							),
@@ -1066,6 +1104,7 @@ ${trkpts}
 					const visibleIds = new SvelteSet<number>();
 					for (const polygon of visiblePolygons) {
 						visibleIds.add(polygon.id);
+						const useHighRes = wantsHighRes(polygon.id);
 						const detail = useHighRes ? (detailsById[polygon.id] ?? null) : null;
 						// For high-res rendering, prefer the MapImage endpoint over the blob `url`
 						// in the metadata. The blob `url` points to the stored image at the
@@ -1160,6 +1199,12 @@ ${trkpts}
 						overlay.on('click', () => {
 							overlay.bringToFront();
 						});
+						const overlayId = polygon.id;
+						overlay.on('load', () => {
+							if (omapsOverlayUrls.get(overlayId)?.startsWith(OMAPS_HIGHRES_IMAGE_BASE_URL)) {
+								omapsHighResLoaded.add(overlayId);
+							}
+						});
 						overlay.addTo(omapsOverlayGroup);
 						omapsOverlaysById.set(polygon.id, overlay);
 						omapsOverlayUrls.set(polygon.id, imageUrl);
@@ -1196,9 +1241,9 @@ ${trkpts}
 
 			// Create layer control
 			const baseLayers = {
+				Omaps: omapsCompositeLayer,
 				Stockholm: stockholmLayer,
 				OpenStreetMap: osmLayer,
-				Omaps: omapsCompositeLayer,
 				CyclOSM: cyclosmLayer
 			};
 
@@ -1782,6 +1827,7 @@ locationButton.innerHTML = locationSvg.replace('<svg', '<svg width="18" height="
 				const index = runNextIndex;
 				const isFinish = index >= course.route.length - 1;
 				foundControls.add(index);
+				cancelManualHold();
 				runDwellStart = null;
 				runDwellMs = 0;
 				playCheckpointSound(isFinish);
@@ -1870,6 +1916,7 @@ locationButton.innerHTML = locationSvg.replace('<svg', '<svg width="18" height="
 			};
 
 			stopRun = () => {
+				cancelManualHold();
 				runActive = false;
 				runFinished = false;
 				runDwellStart = null;
@@ -1911,6 +1958,8 @@ locationButton.innerHTML = locationSvg.replace('<svg', '<svg width="18" height="
 					scheduleOmapsOverlayRefresh();
 				}
 			});
+			// Omaps is the default layer, so load its overlays for the initial view.
+			scheduleOmapsOverlayRefresh();
 
 			// Load and draw a shared course from URL if present
 			const sharedCourse = loadCourseFromUrl();
@@ -2104,10 +2153,23 @@ locationButton.innerHTML = locationSvg.replace('<svg', '<svg width="18" height="
 			<div class="mt-3 flex gap-2">
 				<button
 					type="button"
-					onclick={() => punchCurrentControl()}
-					class="flex-1 rounded-xl bg-pink-600 py-4 text-lg font-bold text-white active:bg-pink-800"
+					onpointerdown={startManualHold}
+					onpointerup={cancelManualHold}
+					onpointerleave={cancelManualHold}
+					onpointercancel={cancelManualHold}
+					oncontextmenu={(event) => event.preventDefault()}
+					class="relative flex-1 touch-none overflow-hidden rounded-xl bg-pink-600 py-4 text-lg font-bold text-white select-none"
 				>
-					Punch {runNextIndex >= lastIndex ? 'finish' : `control ${runNextIndex}`}
+					<span
+						class="absolute inset-y-0 left-0 bg-pink-900"
+						style={`width: ${Math.min(100, (manualHoldMs / MANUAL_PUNCH_HOLD_MS) * 100)}%`}
+						aria-hidden="true"
+					></span>
+					<span class="relative">
+						{manualHoldMs > 0
+							? 'Keep holding…'
+							: `Hold to punch ${runNextIndex >= lastIndex ? 'finish' : `control ${runNextIndex}`}`}
+					</span>
 				</button>
 				<button
 					type="button"
