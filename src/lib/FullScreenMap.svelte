@@ -1673,7 +1673,7 @@ locationButton.innerHTML = locationSvg.replace('<svg', '<svg width="18" height="
 						[map.layerPointToLatLng(clippedFrom), map.layerPointToLatLng(clippedTo)],
 						{
 							color: legDone ? '#9ca3af' : '#ec4899',
-							weight: legActive ? 7 : 5,
+							weight: legActive ? 4 : 3,
 							opacity: runActive && !legActive ? 0.6 : 0.9,
 							dashArray: '',
 							className: 'course-route'

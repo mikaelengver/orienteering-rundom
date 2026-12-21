@@ -17,6 +17,7 @@ export interface ControlCandidate {
 
 const OVERPASS_ENDPOINTS = [
 	'https://overpass-api.de/api/interpreter',
+	'https://overpass.kumi.systems/api/interpreter',
 	'https://overpass.private.coffee/api/interpreter',
 	'https://maps.mail.ru/osm/tools/overpass/api/interpreter'
 ];
@@ -83,26 +84,39 @@ way["building"]${around};
 out center qt;`;
 }
 
+// Public Overpass servers are often overloaded and answer 429/504. Try every
+// server, and if all fail, wait a moment and go round once more.
+const OVERPASS_ROUNDS = 2;
+const OVERPASS_RETRY_DELAY_MS = 2000;
+const OVERPASS_REQUEST_TIMEOUT_MS = 30000;
+
 async function fetchOverpass(query: string): Promise<OverpassElement[]> {
 	let lastError: unknown = null;
-	for (const endpoint of OVERPASS_ENDPOINTS) {
-		try {
-			const response = await fetch(endpoint, {
-				method: 'POST',
-				headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-				body: `data=${encodeURIComponent(query)}`
-			});
-			if (!response.ok) {
-				lastError = new Error(`Overpass responded ${response.status}`);
-				continue;
+	for (let round = 0; round < OVERPASS_ROUNDS; round++) {
+		if (round > 0) await new Promise((resolve) => setTimeout(resolve, OVERPASS_RETRY_DELAY_MS));
+		for (const endpoint of OVERPASS_ENDPOINTS) {
+			try {
+				const response = await fetch(endpoint, {
+					method: 'POST',
+					headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+					body: `data=${encodeURIComponent(query)}`,
+					signal: AbortSignal.timeout(OVERPASS_REQUEST_TIMEOUT_MS)
+				});
+				if (!response.ok) {
+					lastError = new Error(`Overpass responded ${response.status}`);
+					continue;
+				}
+				const payload = (await response.json()) as { elements?: OverpassElement[] };
+				return payload.elements ?? [];
+			} catch (err) {
+				lastError = err;
 			}
-			const payload = (await response.json()) as { elements?: OverpassElement[] };
-			return payload.elements ?? [];
-		} catch (err) {
-			lastError = err;
 		}
 	}
-	throw lastError instanceof Error ? lastError : new Error('Could not load map data');
+	console.error('All Overpass servers failed', lastError);
+	throw new Error(
+		'The map data servers (OpenStreetMap Overpass) are busy right now. Please try again in a minute.'
+	);
 }
 
 const METERS_PER_DEG_LAT = 111320;
