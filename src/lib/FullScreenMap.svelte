@@ -83,6 +83,34 @@
 	let startRun = $state<() => void>(() => {});
 	let stopRun = $state<() => void>(() => {});
 	let punchCurrentControl = $state<() => void>(() => {});
+	// While running the position is hidden; this button shows it for a while.
+	const RUN_SHOW_POSITION_MS = 5000;
+	let runPositionVisible = $state(false);
+	let showRunPosition = $state<() => void>(() => {});
+	// After a punch the map turns to the next leg slowly instead of jumping.
+	const RUN_LEG_TRANSITION_MS = 5000;
+
+	// Map scale. 1:4000 is the default; the label shows the current scale.
+	// Scale is nominal: one CSS pixel is taken as 1/96 inch (0.2646 mm).
+	const DEFAULT_MAP_SCALE = 4000;
+	const METERS_PER_CSS_PX_AT_1_TO_1 = 0.0254 / 96;
+	const EARTH_CIRCUMFERENCE_M = 40075016.686;
+	let mapScale: number | null = $state(null);
+
+	function metersPerPixel(zoom: number, lat: number) {
+		return (EARTH_CIRCUMFERENCE_M * Math.cos((lat * Math.PI) / 180)) / (256 * 2 ** zoom);
+	}
+
+	function zoomForScale(scale: number, lat: number) {
+		const mpp = scale * METERS_PER_CSS_PX_AT_1_TO_1;
+		return Math.log2((EARTH_CIRCUMFERENCE_M * Math.cos((lat * Math.PI) / 180)) / (256 * mpp));
+	}
+
+	function formatScale(scale: number) {
+		// Two significant figures: 1:4 000, 1:5 600, 1:12 000.
+		const magnitude = 10 ** Math.max(0, Math.floor(Math.log10(scale)) - 1);
+		return `1:${(Math.round(scale / magnitude) * magnitude).toLocaleString('sv-SE')}`;
+	}
 
 	// Manual punch: the button must be held for the same 3 s as the GPS dwell,
 	// so a stray tap in a pocket or on the run can't punch by mistake.
@@ -140,9 +168,9 @@
 	const LOCATION_TIMEOUT_MS = 10000;
 	const TRAIL_LOG_INTERVAL_MS = 3000; // Log position every 3 seconds
 	const OMAPS_REFRESH_DEBOUNCE_MS = 160;
-	// High-res Omaps overlays kick in at zoom 17 (Web Mercator), roughly the
-	// scale where the low-res preview images start to look blurry.
-	const OMAPS_HIGHRES_MIN_ZOOM = 17;
+	// High-res Omaps overlays kick in at zoom 16 (Web Mercator), so the default
+	// 1:4000 view (about zoom 16.2 in Stockholm) shows the sharp map.
+	const OMAPS_HIGHRES_MIN_ZOOM = 16;
 	const OMAPS_MAX_VISIBLE_OVERLAYS = 12;
 	const OMAPS_LOWRES_OPACITY = 0.5;
 	const OMAPS_HIGHRES_OPACITY = 1;
@@ -822,10 +850,22 @@ ${trkpts}
 				zoomControl: true,
 				minZoom: 4,
 				maxZoom: 19,
-				zoomAnimation: false,
-				markerZoomAnimation: false
-			}).setView([59.2754, 17.9819], 15);
+				// Fractional zoom with animation, so pinch, wheel and the +/- buttons
+				// zoom smoothly instead of jumping a whole level at a time.
+				zoomSnap: 0,
+				zoomDelta: 0.5,
+				wheelPxPerZoomLevel: 120,
+				zoomAnimation: true,
+				markerZoomAnimation: true
+			}).setView([59.2754, 17.9819], zoomForScale(DEFAULT_MAP_SCALE, 59.2754));
 			isMapReady = true;
+
+			const updateMapScale = () => {
+				const center = map.getCenter();
+				mapScale = metersPerPixel(map.getZoom(), center.lat) / METERS_PER_CSS_PX_AT_1_TO_1;
+			};
+			updateMapScale();
+			map.on('zoom zoomend moveend', updateMapScale);
 
 			map.whenReady(() => {
 				map.invalidateSize();
@@ -1290,7 +1330,7 @@ ${trkpts}
 				}
 
 				if (isLocationTrackingActive) {
-					const targetZoom = Math.min(map.getMaxZoom(), 15);
+					const targetZoom = Math.min(map.getMaxZoom(), zoomForScale(DEFAULT_MAP_SCALE, latitude));
 					map.flyTo(latLng, targetZoom, { duration: 1 });
 				}
 			};
@@ -1775,31 +1815,93 @@ locationButton.innerHTML = locationSvg.replace('<svg', '<svg width="18" height="
 				return ((Math.atan2(y, x) / toRad) + 360) % 360;
 			};
 
-			// Rotate and zoom the map so the previous control is at the bottom of
-			// the screen and the next control at the top.
-			const showCurrentLeg = () => {
+			// Turn the map so the leg points up, with the previous control near the
+			// bottom and the next control near the top. The zoom is left as the
+			// runner set it (1:4000 by default): if the whole leg fits it is
+			// centred between the top controls and the run panel, otherwise the
+			// previous control is kept at the bottom.
+			let legAnimationFrame: number | null = null;
+			const cancelLegAnimation = () => {
+				if (legAnimationFrame !== null) {
+					cancelAnimationFrame(legAnimationFrame);
+					legAnimationFrame = null;
+				}
+			};
+			map.on('dragstart', cancelLegAnimation);
+
+			// Move `distanceM` metres from `origin` in compass direction `bearingDeg`.
+			const offsetLatLng = (origin: { lat: number; lng: number }, bearingDeg: number, distanceM: number) => {
+				const rad = (bearingDeg * Math.PI) / 180;
+				const dLat = (distanceM * Math.cos(rad)) / 111320;
+				const dLng =
+					(distanceM * Math.sin(rad)) / (111320 * Math.cos((origin.lat * Math.PI) / 180));
+				return L.latLng(origin.lat + dLat, origin.lng + dLng);
+			};
+
+			const getLegView = () => {
 				const course = activeCourse;
-				if (!course) return;
+				if (!course) return null;
 				const toIdx = Math.min(runNextIndex, course.route.length - 1);
 				const fromIdx = Math.max(0, toIdx - 1);
 				const from = L.latLng(course.route[fromIdx][0], course.route[fromIdx][1]);
 				const to = L.latLng(course.route[toIdx][0], course.route[toIdx][1]);
-
-				map.setBearing(-getLegBearing(from, to));
+				const legBearing = getLegBearing(from, to);
 
 				const size = map.getSize();
-				const usableHeight = Math.max(120, size.y - RUN_TOP_PAD_PX - RUN_BOTTOM_PAD_PX - 60);
-				const legMeters = Math.max(from.distanceTo(to), 60);
-				const midLat = (from.lat + to.lat) / 2;
-				const metersPerPixel = legMeters / usableHeight;
-				const fitZoom = Math.log2(
-					(40075016.686 * Math.cos((midLat * Math.PI) / 180)) / (256 * metersPerPixel)
-				);
-				const zoom = Math.max(12, Math.min(18, map.getMaxZoom(), Math.floor(fitZoom)));
-				const middle = L.latLng(midLat, (from.lng + to.lng) / 2);
-				map.setView(middle, zoom, { animate: false });
-				// Move the leg up so it sits between the top controls and the run panel.
-				map.panBy([0, (RUN_BOTTOM_PAD_PX - RUN_TOP_PAD_PX) / 2], { animate: false });
+				const zoom = map.getZoom();
+				const mpp = metersPerPixel(zoom, (from.lat + to.lat) / 2);
+				const margin = 40;
+				const usableTop = RUN_TOP_PAD_PX + margin;
+				const usableBottom = size.y - RUN_BOTTOM_PAD_PX - margin;
+				const usableHeight = Math.max(120, usableBottom - usableTop);
+				const legMeters = from.distanceTo(to);
+				let center;
+				if (legMeters <= usableHeight * mpp) {
+					// Whole leg fits: put its middle in the middle of the free area.
+					const middle = L.latLng((from.lat + to.lat) / 2, (from.lng + to.lng) / 2);
+					// The middle sits above the screen centre, so the centre is behind it.
+					const shiftPx = size.y / 2 - (usableTop + usableBottom) / 2;
+					center = offsetLatLng(middle, legBearing + 180, shiftPx * mpp);
+				} else {
+					// Leg is longer than the screen: keep the previous control at the bottom.
+					const shiftPx = usableBottom - size.y / 2;
+					center = offsetLatLng(from, legBearing, shiftPx * mpp);
+				}
+				return { bearing: -legBearing, center, zoom };
+			};
+
+			const showCurrentLeg = (durationMs = 0) => {
+				const view = getLegView();
+				if (!view) return;
+				cancelLegAnimation();
+				if (durationMs <= 0) {
+					map.setBearing(view.bearing);
+					map.setView(view.center, view.zoom, { animate: false });
+					return;
+				}
+				const startBearing = map.getBearing();
+				// Turn the short way round.
+				const bearingDelta = ((((view.bearing - startBearing) % 360) + 540) % 360) - 180;
+				const startCenter = map.getCenter();
+				const startTime = performance.now();
+				const ease = (t: number) => (t < 0.5 ? 2 * t * t : 1 - (-2 * t + 2) ** 2 / 2);
+				const step = () => {
+					const t = Math.min(1, (performance.now() - startTime) / durationMs);
+					const k = ease(t);
+					// Re-aim each frame so a zoom during the turn still ends up right.
+					const target = getLegView() ?? view;
+					map.setBearing(startBearing + bearingDelta * k);
+					map.setView(
+						L.latLng(
+							startCenter.lat + (target.center.lat - startCenter.lat) * k,
+							startCenter.lng + (target.center.lng - startCenter.lng) * k
+						),
+						map.getZoom(),
+						{ animate: false }
+					);
+					legAnimationFrame = t < 1 ? requestAnimationFrame(step) : null;
+				};
+				legAnimationFrame = requestAnimationFrame(step);
 			};
 
 			const updateRunTarget = () => {
@@ -1839,29 +1941,24 @@ locationButton.innerHTML = locationSvg.replace('<svg', '<svg width="18" height="
 				}
 				drawCourse(course);
 				if (!isFinish) {
-					showCurrentLeg();
+					showCurrentLeg(RUN_LEG_TRANSITION_MS);
 					updateRunTarget();
 				}
 			};
 			punchCurrentControl = punchControl;
 
-			const handleRunPosition = (lat: number, lng: number, accuracy: number) => {
-				if (!runActive) return;
-				runLastPosition = { lat, lng };
-				runAccuracyM = accuracy;
-				const latLng = L.latLng(lat, lng);
-				if (!runUserMarker) {
-					runUserMarker = L.circleMarker(latLng, {
-						radius: 8,
-						color: '#1d4ed8',
-						fillColor: '#3b82f6',
-						fillOpacity: 0.9,
-						weight: 2,
-						interactive: false
-					}).addTo(map);
-				} else {
-					runUserMarker.setLatLng(latLng);
+			const hideRunPosition = () => {
+				for (const layer of [runUserMarker, runAccuracyCircle]) {
+					if (layer && map.hasLayer(layer)) map.removeLayer(layer);
 				}
+				runUserMarker = null;
+				runAccuracyCircle = null;
+			};
+
+			const renderRunPosition = () => {
+				if (!runLastPosition) return;
+				const latLng = L.latLng(runLastPosition.lat, runLastPosition.lng);
+				const accuracy = runAccuracyM ?? 0;
 				if (!runAccuracyCircle) {
 					runAccuracyCircle = L.circle(latLng, {
 						radius: accuracy,
@@ -1875,6 +1972,62 @@ locationButton.innerHTML = locationSvg.replace('<svg', '<svg width="18" height="
 					runAccuracyCircle.setLatLng(latLng);
 					runAccuracyCircle.setRadius(accuracy);
 				}
+				if (!runUserMarker) {
+					runUserMarker = L.circleMarker(latLng, {
+						radius: 8,
+						color: '#1d4ed8',
+						fillColor: '#3b82f6',
+						fillOpacity: 0.9,
+						weight: 2,
+						interactive: false
+					}).addTo(map);
+				} else {
+					runUserMarker.setLatLng(latLng);
+				}
+			};
+
+			// The position is hidden while running; the button shows it for 5 s.
+			// If the runner is off screen the map pans there, and turns back to
+			// the leg view when the time is up.
+			let runPositionTimer: ReturnType<typeof setTimeout> | null = null;
+			let runPositionPanned = false;
+			const endRunPositionPeek = () => {
+				if (runPositionTimer) clearTimeout(runPositionTimer);
+				runPositionTimer = null;
+				runPositionVisible = false;
+				hideRunPosition();
+				if (runPositionPanned && runActive && !runFinished) showCurrentLeg(1000);
+				runPositionPanned = false;
+			};
+			showRunPosition = () => {
+				if (!runActive) return;
+				if (runPositionTimer) clearTimeout(runPositionTimer);
+				runPositionVisible = true;
+				renderRunPosition();
+				if (runLastPosition) {
+					const point = map.latLngToContainerPoint(
+						L.latLng(runLastPosition.lat, runLastPosition.lng)
+					);
+					const size = map.getSize();
+					const offScreen =
+						point.x < 20 ||
+						point.x > size.x - 20 ||
+						point.y < RUN_TOP_PAD_PX ||
+						point.y > size.y - RUN_BOTTOM_PAD_PX;
+					if (offScreen) {
+						cancelLegAnimation();
+						map.panTo(L.latLng(runLastPosition.lat, runLastPosition.lng), { animate: true });
+						runPositionPanned = true;
+					}
+				}
+				runPositionTimer = setTimeout(endRunPositionPeek, RUN_SHOW_POSITION_MS);
+			};
+
+			const handleRunPosition = (lat: number, lng: number, accuracy: number) => {
+				if (!runActive) return;
+				runLastPosition = { lat, lng };
+				runAccuracyM = accuracy;
+				if (runPositionVisible) renderRunPosition();
 				updateRunTarget();
 			};
 
@@ -1910,6 +2063,8 @@ locationButton.innerHTML = locationSvg.replace('<svg', '<svg width="18" height="
 					}
 				}, 200);
 				drawCourse(course);
+				const startPoint = course.route[0];
+				map.setZoom(zoomForScale(DEFAULT_MAP_SCALE, startPoint[0]), { animate: false });
 				showCurrentLeg();
 				updateRunTarget();
 				error = null;
@@ -1926,11 +2081,8 @@ locationButton.innerHTML = locationSvg.replace('<svg', '<svg width="18" height="
 					clearInterval(runTicker);
 					runTicker = null;
 				}
-				for (const layer of [runUserMarker, runAccuracyCircle]) {
-					if (layer && map.hasLayer(layer)) map.removeLayer(layer);
-				}
-				runUserMarker = null;
-				runAccuracyCircle = null;
+				cancelLegAnimation();
+				endRunPositionPeek();
 				map.setBearing(0);
 				if (!wakeLockWasEnabledBeforeRun) setWakeLockEnabled(false);
 				if (activeCourse) drawCourse(activeCourse);
@@ -1938,6 +2090,9 @@ locationButton.innerHTML = locationSvg.replace('<svg', '<svg width="18" height="
 			stopRunTicker = () => {
 				if (runTicker) clearInterval(runTicker);
 				runTicker = null;
+				cancelLegAnimation();
+				if (runPositionTimer) clearTimeout(runPositionTimer);
+				runPositionTimer = null;
 			};
 
 			// Redraw the course only when the zoom level changes. Route segments are
@@ -2111,11 +2266,25 @@ locationButton.innerHTML = locationSvg.replace('<svg', '<svg width="18" height="
 		{/if}
 	</div>
 {/if}
+{#if mapScale !== null && !(runActive && activeCourse)}
+	<span
+		class="map-scale pointer-events-none absolute right-3 z-[1000] rounded bg-white/90 px-2 py-0.5 text-sm font-semibold tabular-nums text-gray-800 shadow"
+	>
+		{formatScale(mapScale)}
+	</span>
+{/if}
 {#if runActive && activeCourse}
 	{@const lastIndex = activeCourse.route.length - 1}
 	{@const targetLabel =
 		runNextIndex >= lastIndex ? 'Finish' : `Control ${runNextIndex} / ${lastIndex - 1}`}
 	<div class="run-panel absolute inset-x-0 bottom-0 z-[1001] bg-white/95 px-4 pt-3 shadow-2xl backdrop-blur-sm">
+		{#if mapScale !== null}
+			<span
+				class="pointer-events-none absolute right-3 bottom-full mb-2 rounded bg-white/90 px-2 py-0.5 text-sm font-semibold tabular-nums text-gray-800 shadow"
+			>
+				{formatScale(mapScale)}
+			</span>
+		{/if}
 		{#if runFinished}
 			<p class="text-center text-2xl font-bold text-green-700">Course completed! 🎉</p>
 			<button
@@ -2173,6 +2342,17 @@ locationButton.innerHTML = locationSvg.replace('<svg', '<svg width="18" height="
 				</button>
 				<button
 					type="button"
+					onclick={() => showRunPosition()}
+					disabled={runPositionVisible}
+					title="Show my position for 5 seconds"
+					aria-label="Show my position for 5 seconds"
+					class="rounded-xl bg-blue-600 px-4 text-white disabled:bg-blue-300"
+				>
+					<span class="block text-xl leading-none">◎</span>
+					<span class="block text-xs font-semibold">{runPositionVisible ? 'Shown' : 'Where?'}</span>
+				</button>
+				<button
+					type="button"
 					onclick={() => {
 						if (confirm('End the run?')) stopRun();
 					}}
@@ -2195,6 +2375,10 @@ locationButton.innerHTML = locationSvg.replace('<svg', '<svg width="18" height="
 {/if}
 
 <style>
+	/* Sits above the Leaflet attribution in the bottom-right corner. */
+	.map-scale {
+		bottom: calc(1.75rem + env(safe-area-inset-bottom));
+	}
 	.run-bottom {
 		bottom: max(1.5rem, env(safe-area-inset-bottom));
 	}
