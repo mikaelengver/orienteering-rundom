@@ -1,8 +1,8 @@
 <script lang="ts">
-	import { onMount } from 'svelte';
 	import type { OrienteeringCourse } from '$lib/courseGenerator';
 	import {
 		parseIofCourses,
+		parseLiveloxEventId,
 		type LiveloxCourse,
 		type LiveloxEvent
 	} from '$lib/livelox';
@@ -17,11 +17,15 @@
 
 	let events: LiveloxEvent[] = $state([]);
 	let courses: LiveloxCourse[] = $state([]);
-	let selectedEvent: LiveloxEvent | null = $state(null);
+	let selectedEvent: { id: number; name: string } | null = $state(null);
+	let eventInput = $state('');
 	let status: string | null = $state(null);
 
 	async function request(url: string): Promise<Response> {
 		const response = await fetch(url);
+		if (response.status === 404) {
+			throw new Error('No published courses found for this event. Check the link or id.');
+		}
 		if (!response.ok) throw new Error('Livelox did not answer. Try again in a while.');
 		return response;
 	}
@@ -47,7 +51,17 @@
 		}
 	}
 
-	async function openEvent(event: LiveloxEvent) {
+	function openFromInput(submitEvent: SubmitEvent) {
+		submitEvent.preventDefault();
+		const id = parseLiveloxEventId(eventInput);
+		if (id === null) {
+			status = 'Enter an event link such as livelox.com/Events/Show/211569, or just the number.';
+			return;
+		}
+		void openEvent({ id, name: `Event ${id}` });
+	}
+
+	async function openEvent(event: { id: number; name: string }) {
 		selectedEvent = event;
 		courses = [];
 		status = 'Loading courses…';
@@ -55,7 +69,8 @@
 			const response = await request(`/api/livelox/courses/${event.id}`);
 			const loaded = parseIofCourses(await response.text(), event.id);
 			if (selectedEvent?.id !== event.id) return;
-			courses = loaded;
+			courses = loaded.courses;
+			if (loaded.eventName) selectedEvent = { id: event.id, name: loaded.eventName };
 			status = courses.length ? null : 'This event has no courses that can be used.';
 		} catch (err) {
 			if (selectedEvent?.id !== event.id) return;
@@ -79,8 +94,6 @@
 			.filter(Boolean)
 			.join(' · ');
 	}
-
-	onMount(loadEvents);
 </script>
 
 {#if selectedEvent}
@@ -88,6 +101,35 @@
 		<button type="button" class="font-semibold text-blue-600" onclick={closeEvent}>‹ Back</button>
 		<strong class="truncate text-gray-800">{selectedEvent.name}</strong>
 	</div>
+{:else}
+	<form class="flex flex-col gap-2" onsubmit={openFromInput}>
+		<label for="livelox-event" class="font-medium text-gray-700">Event link or id</label>
+		<div class="flex gap-2">
+			<!-- 16px text, so iOS does not zoom in on focus. -->
+			<input
+				id="livelox-event"
+				type="text"
+				autocomplete="off"
+				autocapitalize="off"
+				placeholder="livelox.com/Events/Show/…"
+				bind:value={eventInput}
+				class="min-w-0 flex-1 rounded-md border border-gray-300 px-3 py-2 text-base text-gray-800"
+			/>
+			<button
+				type="submit"
+				class="rounded-md bg-blue-500 px-4 py-2 font-medium text-white hover:bg-blue-600"
+			>
+				Open
+			</button>
+		</div>
+	</form>
+	{#if events.length === 0}
+		<button
+			type="button"
+			class="self-start font-medium text-blue-600 underline"
+			onclick={loadEvents}>Find events near me</button
+		>
+	{/if}
 {/if}
 {#if status}
 	<p class="text-gray-600" role="status">{status}</p>

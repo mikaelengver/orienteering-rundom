@@ -53,6 +53,15 @@ export function parseLiveloxEvents(payload: unknown): LiveloxEvent[] {
 	});
 }
 
+/** Read the event id from a Livelox event link, or from the bare id. */
+export function parseLiveloxEventId(input: string): number | null {
+	const match =
+		/^\s*(\d+)\s*$/.exec(input) ??
+		/livelox\.com\/Events\/Show\/(\d+)(?![^/?#\s])/i.exec(input);
+	const id = Number(match?.[1]);
+	return Number.isSafeInteger(id) && id > 0 ? id : null;
+}
+
 function childElements(parent: Element, name: string): Element[] {
 	return Array.from(parent.children).filter((child) => child.localName === name);
 }
@@ -65,7 +74,10 @@ function childText(parent: Element, name: string): string {
  * Read the runnable courses from an IOF XML 3.0 CourseData document. A course is
  * left out when a control has no position, since the order would be wrong without it.
  */
-export function parseIofCourses(xml: string, eventId: number): LiveloxCourse[] {
+export function parseIofCourses(
+	xml: string,
+	eventId: number
+): { eventName: string; courses: LiveloxCourse[] } {
 	const doc = new DOMParser().parseFromString(xml, 'application/xml');
 	if (doc.getElementsByTagName('parsererror').length > 0) {
 		throw new Error('Could not read the courses from Livelox');
@@ -124,5 +136,6 @@ export function parseIofCourses(xml: string, eventId: number): LiveloxCourse[] {
 			});
 		}
 	}
-	return result;
+	const event = doc.getElementsByTagNameNS('*', 'Event')[0];
+	return { eventName: event ? childText(event, 'Name') : '', courses: result };
 }

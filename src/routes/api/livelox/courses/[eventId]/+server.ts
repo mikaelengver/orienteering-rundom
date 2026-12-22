@@ -18,6 +18,12 @@ export const GET: RequestHandler = async ({ params, fetch }) => {
 			includeClasses: 'true',
 			includeClassConnections: 'true'
 		});
+		if (upstream.status === 404) {
+			return json(
+				{ error: 'Livelox has no published courses for this event.' },
+				{ status: 404 }
+			);
+		}
 		if (!upstream.ok) {
 			return json({ error: `Livelox request failed (${upstream.status})` }, { status: 502 });
 		}
