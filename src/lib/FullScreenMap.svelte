@@ -12,9 +12,11 @@
 		Polyline
 	} from 'leaflet';
 	import locationSvg from '$lib/assets/location-crosshairs-solid-full.svg?raw';
+	import Compass from '$lib/Compass.svelte';
 	import CoursePlannerModal from '$lib/CoursePlannerModal.svelte';
 	import { generateCourse, type OrienteeringCourse } from '$lib/courseGenerator';
 	import { createRunSounds, type RunSounds } from '$lib/runSounds';
+	import { createSpeedMeter, formatPace } from '$lib/runSpeed';
 	import { faCircleNodes } from '@fortawesome/free-solid-svg-icons';
 
 	type TrailPoint = {
@@ -81,6 +83,18 @@
 	let runDistanceM: number | null = $state(null);
 	let runAccuracyM: number | null = $state(null);
 	let runDwellMs = $state(0);
+	const runSpeedMeter = createSpeedMeter();
+	let runSpeedMps: number | null = $state(null);
+	let compass: Compass | undefined;
+	const COMPASS_DENIED_MESSAGE =
+		'The compass is blocked. Close Safari, open the page again and allow motion access.';
+
+	function handleCompassDenied() {
+		error = COMPASS_DENIED_MESSAGE;
+		setTimeout(() => {
+			if (error === COMPASS_DENIED_MESSAGE) error = null;
+		}, 6000);
+	}
 	let startRun = $state<() => void>(() => {});
 	let stopRun = $state<() => void>(() => {});
 	let punchCurrentControl = $state<() => void>(() => {});
@@ -349,6 +363,7 @@
 		if (start) {
 			// Still inside the click that opened the run: unlock audio now.
 			runSounds?.prime();
+			void compass?.enable();
 		}
 
 		if (!isMapReady) {
@@ -1748,6 +1763,7 @@ locationButton.innerHTML = locationSvg.replace('<svg', '<svg width="18" height="
 			// ---------- Run mode ----------
 			let runUserMarker: CircleMarker | null = null;
 			let runAccuracyCircle: Circle | null = null;
+			let runArrowMarker: Marker | null = null;
 			let runLastPosition: { lat: number; lng: number } | null = null;
 			let runDwellStart: number | null = null;
 			let lastAccuracyM: number | null = null;
@@ -1894,6 +1910,7 @@ locationButton.innerHTML = locationSvg.replace('<svg', '<svg width="18" height="
 					runNextIndex = index + 1;
 				}
 				drawCourse(course);
+				updateRunArrow();
 				if (!isFinish) {
 					showCurrentLeg(RUN_LEG_TRANSITION_MS);
 					updateRunTarget();
@@ -1901,12 +1918,48 @@ locationButton.innerHTML = locationSvg.replace('<svg', '<svg width="18" height="
 			};
 			punchCurrentControl = punchControl;
 
+			// Small arrow beside the position dot, pointing at the next control.
+			// It is only on the map while the dot is.
+			const updateRunArrow = () => {
+				const course = activeCourse;
+				if (!runUserMarker || !runActive || runFinished || !course) {
+					if (runArrowMarker) map.removeLayer(runArrowMarker);
+					runArrowMarker = null;
+					return;
+				}
+				const from = runUserMarker.getLatLng();
+				const target = course.route[Math.min(runNextIndex, course.route.length - 1)];
+				if (!runArrowMarker) {
+					runArrowMarker = L.marker(from, {
+						icon: L.divIcon({
+							className: 'run-arrow-icon',
+							html: '<svg viewBox="0 0 80 80" width="80" height="80" aria-hidden="true"><path d="M40 6 L51 25 L40 20 L29 25 Z" fill="#1d4ed8" stroke="white" stroke-width="2" stroke-linejoin="round"/></svg>',
+							iconSize: [80, 80],
+							iconAnchor: [40, 40]
+						}),
+						interactive: false,
+						keyboard: false,
+						zIndexOffset: 1000
+					}).addTo(map);
+				} else {
+					runArrowMarker.setLatLng(from);
+				}
+				const svg = runArrowMarker.getElement()?.querySelector('svg');
+				if (svg) {
+					// The map itself is turned, so add its bearing to the compass direction.
+					const angle = getLegBearing(from, { lat: target[0], lng: target[1] }) + map.getBearing();
+					svg.style.transform = `rotate(${angle}deg)`;
+				}
+			};
+			map.on('rotate', updateRunArrow);
+
 			const hideRunPosition = () => {
 				for (const layer of [runUserMarker, runAccuracyCircle]) {
 					if (layer && map.hasLayer(layer)) map.removeLayer(layer);
 				}
 				runUserMarker = null;
 				runAccuracyCircle = null;
+				updateRunArrow();
 			};
 
 			const renderRunPosition = () => {
@@ -1938,6 +1991,7 @@ locationButton.innerHTML = locationSvg.replace('<svg', '<svg width="18" height="
 				} else {
 					runUserMarker.setLatLng(latLng);
 				}
+				updateRunArrow();
 			};
 
 			// The position is hidden while running; the button shows it for 5 s.
@@ -2009,7 +2063,10 @@ locationButton.innerHTML = locationSvg.replace('<svg', '<svg width="18" height="
 				wakeLockWasEnabledBeforeRun = wakeLockEnabled;
 				setWakeLockEnabled(true);
 				if (runTicker) clearInterval(runTicker);
+				runSpeedMeter.reset();
+				runSpeedMps = null;
 				runTicker = setInterval(() => {
+					runSpeedMps = runSpeedMeter.current();
 					if (runDwellStart === null) return;
 					runDwellMs = Date.now() - runDwellStart;
 					if (runDwellMs >= RUN_DWELL_MS) {
@@ -2109,6 +2166,7 @@ locationButton.innerHTML = locationSvg.replace('<svg', '<svg width="18" height="
 						) {
 							error = null;
 						}
+						if (runActive) runSpeedMeter.add(position);
 						handleRunPosition(latitude, longitude, position.coords.accuracy);
 					},
 					(locationError) => {
@@ -2194,12 +2252,16 @@ locationButton.innerHTML = locationSvg.replace('<svg', '<svg width="18" height="
 		</button>
 	</div>
 {/if}
+<Compass bind:this={compass} onDenied={handleCompassDenied} />
 {#if !runActive && !pendingControlEdit && (activeCourse || (gpxDownloadUrl && !isRecordingTrail))}
 	<div class="run-bottom absolute left-1/2 z-[1000] flex -translate-x-1/2 flex-col items-center gap-2">
 		{#if activeCourse}
 			<button
 				type="button"
-				onclick={() => startRun()}
+				onclick={() => {
+					void compass?.enable();
+					startRun();
+				}}
 				class="rounded-full bg-pink-600 px-8 py-3 text-lg font-bold text-white shadow-lg hover:bg-pink-700"
 			>
 				▶ Start run
@@ -2248,9 +2310,16 @@ locationButton.innerHTML = locationSvg.replace('<svg', '<svg width="18" height="
 			</button>
 		{:else}
 			<div class="flex items-baseline justify-between gap-2">
-				<span class="text-xl font-bold text-gray-900">Next: {targetLabel}</span>
-				<span class="text-3xl font-bold tabular-nums text-gray-900">
-					{runDistanceM === null ? '–' : `${Math.round(runDistanceM)} m`}
+				<span class="text-xl font-bold text-gray-900">
+					<span class="hidden min-[440px]:inline">Next: </span>{targetLabel}
+				</span>
+				<span class="flex items-baseline gap-3 whitespace-nowrap tabular-nums">
+					<span class="text-base font-semibold text-gray-600" aria-label="Current pace">
+						{formatPace(runSpeedMps)}
+					</span>
+					<span class="text-3xl font-bold text-gray-900">
+						{runDistanceM === null ? '–' : `${Math.round(runDistanceM)} m`}
+					</span>
 				</span>
 			</div>
 			<div class="mt-1 flex items-center justify-between text-sm">
@@ -2457,6 +2526,12 @@ locationButton.innerHTML = locationSvg.replace('<svg', '<svg width="18" height="
 
 	:global(.trail-line) {
 		z-index: 100;
+	}
+
+	:global(.run-arrow-icon) {
+		background: transparent;
+		border: none;
+		pointer-events: none;
 	}
 
 	:global(.control-edit-drag-icon) {
