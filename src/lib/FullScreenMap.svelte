@@ -14,6 +14,7 @@
 	import locationSvg from '$lib/assets/location-crosshairs-solid-full.svg?raw';
 	import CoursePlannerModal from '$lib/CoursePlannerModal.svelte';
 	import { generateCourse, type OrienteeringCourse } from '$lib/courseGenerator';
+	import { createRunSounds, type RunSounds } from '$lib/runSounds';
 	import { faCircleNodes } from '@fortawesome/free-solid-svg-icons';
 
 	type TrailPoint = {
@@ -190,11 +191,7 @@
 	// the race window where multiple in-flight imports could each add a trail
 	// polyline to the map while only the latest is tracked.
 	let leafletLib: typeof import('leaflet') | null = null;
-	// Single shared AudioContext for checkpoint beeps. Browsers cap AudioContexts
-	// per page (Chrome ≈ 6), and an orienteering session can easily hit many
-	// checkpoints — creating a fresh context per beep used to leak resources and
-	// eventually fail silently or exhaust memory.
-	let sharedAudioContext: AudioContext | null = null;
+	let runSounds: RunSounds | null = null;
 	const planIconPath = String(faCircleNodes.icon[4]);
 	const planIconWidth = Number(faCircleNodes.icon[0]);
 	const planIconHeight = Number(faCircleNodes.icon[1]);
@@ -335,21 +332,6 @@
 		return deserializeCourse(serialized);
 	}
 
-	// Create (or wake up) the shared AudioContext. Must run inside a user
-	// gesture, otherwise mobile browsers keep it muted for the whole run.
-	function primeAudio(): void {
-		const AudioContextCtor =
-			window.AudioContext ||
-			(window as Window & { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
-		if (!AudioContextCtor) return;
-		if (!sharedAudioContext || sharedAudioContext.state === 'closed') {
-			sharedAudioContext = new AudioContextCtor();
-		}
-		if (sharedAudioContext.state === 'suspended') {
-			void sharedAudioContext.resume().catch(() => {});
-		}
-	}
-
 	function getCurrentPositionOnce(): Promise<{ lat: number; lng: number }> {
 		return new Promise((resolve, reject) => {
 			if (!('geolocation' in navigator)) {
@@ -371,7 +353,7 @@
 		const { kilometers, controls, start } = event.detail;
 		if (start) {
 			// Still inside the click that opened the run: unlock audio now.
-			primeAudio();
+			runSounds?.prime();
 		}
 
 		if (!isMapReady) {
@@ -734,6 +716,7 @@ ${trkpts}
 	}
 
 	onMount(() => {
+		runSounds = createRunSounds();
 		let locationWatchId: number | null = null;
 		let mountedMap: LeafletMap | null = null;
 		let controlEditMarker: Marker | null = null;
@@ -1627,35 +1610,6 @@ locationButton.innerHTML = locationSvg.replace('<svg', '<svg width="18" height="
 				}
 			});
 
-			// Play checkpoint sound: two loud beeps for a control, a rising
-			// three-tone chord for the finish. Loud enough to hear while running.
-			function playCheckpointSound(isFinish = false) {
-				primeAudio();
-				const audioContext = sharedAudioContext;
-				if (!audioContext) return;
-				const now = audioContext.currentTime;
-				const tones = isFinish ? [660, 880, 1100] : [1000, 1000];
-
-				tones.forEach((frequency, i) => {
-					const t = now + i * 0.22;
-					const osc = audioContext.createOscillator();
-					const gain = audioContext.createGain();
-					osc.connect(gain);
-					gain.connect(audioContext.destination);
-					osc.frequency.value = frequency;
-					osc.type = 'square';
-					gain.gain.setValueAtTime(0.0001, t);
-					gain.gain.exponentialRampToValueAtTime(0.5, t + 0.01);
-					gain.gain.exponentialRampToValueAtTime(0.001, t + 0.18);
-					osc.start(t);
-					osc.stop(t + 0.2);
-				});
-
-				if ('vibrate' in navigator) {
-					navigator.vibrate(isFinish ? [200, 100, 200, 100, 400] : [250]);
-				}
-			}
-
 			// Draw course on map
 			const drawCourseImpl = (course: OrienteeringCourse) => {
 				// Remove previously drawn course layers only
@@ -1957,7 +1911,7 @@ locationButton.innerHTML = locationSvg.replace('<svg', '<svg width="18" height="
 				cancelManualHold();
 				runDwellStart = null;
 				runDwellMs = 0;
-				playCheckpointSound(isFinish);
+				runSounds?.play(isFinish ? 'finish' : 'punch');
 				if (isFinish) {
 					runFinished = true;
 					runDistanceM = null;
@@ -2059,7 +2013,7 @@ locationButton.innerHTML = locationSvg.replace('<svg', '<svg width="18" height="
 			startRun = () => {
 				const course = activeCourse;
 				if (!course) return;
-				primeAudio();
+				runSounds?.play('start');
 				rejectControlEdit();
 				// Follow mode keeps re-centring on the user, which would fight the
 				// leg view, so turn it off while running.
@@ -2232,10 +2186,8 @@ locationButton.innerHTML = locationSvg.replace('<svg', '<svg width="18" height="
 			if (locationWatchId !== null) {
 				navigator.geolocation.clearWatch(locationWatchId);
 			}
-			if (sharedAudioContext && sharedAudioContext.state !== 'closed') {
-				void sharedAudioContext.close().catch(() => {});
-			}
-			sharedAudioContext = null;
+			runSounds?.dispose();
+			runSounds = null;
 			leafletLib = null;
 			trailPolyline = null;
 			if (mountedMap) {
