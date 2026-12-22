@@ -58,6 +58,8 @@
 	};
 
 	let mapContainer: HTMLDivElement | undefined;
+	let { liveloxEnabled = false }: { liveloxEnabled?: boolean } = $props();
+
 	let error: string | null = $state(null);
 	let plannerModal: CoursePlannerModal | undefined;
 	let activeCourse: OrienteeringCourse | null = $state(null);
@@ -214,8 +216,9 @@
 			.join('~');
 		const goal = `${course.goalPoint.index},${fmt(course.goalPoint.lat)},${fmt(course.goalPoint.lng)}`;
 		const route = course.route.map(([lat, lng]) => `${fmt(lat)},${fmt(lng)}`).join('~');
+		const livelox = course.liveloxEventId ? `|l=${course.liveloxEventId}` : '';
 
-		return `v=1|s=${start}|c=${controls}|g=${goal}|d=${Math.round(course.totalDistance)}|r=${route}`;
+		return `v=1|s=${start}|c=${controls}|g=${goal}|d=${Math.round(course.totalDistance)}|r=${route}${livelox}`;
 	}
 
 	function deserializeCourse(serialized: string): OrienteeringCourse | null {
@@ -247,6 +250,7 @@
 					});
 				const [goalIndex, goalLat, goalLng] = (sections.g ?? '').split(',').map(Number);
 				const totalDistance = Number(sections.d ?? '0');
+				const liveloxEventId = /^\d+$/.test(sections.l ?? '') ? Number(sections.l) : undefined;
 				const route = (sections.r ?? '')
 					.split('~')
 					.filter(Boolean)
@@ -278,7 +282,8 @@
 					controls,
 					goalPoint: { index: goalIndex, name: 'Goal', lat: goalLat, lng: goalLng },
 					totalDistance,
-					route
+					route,
+					liveloxEventId
 				};
 			} catch {
 				return null;
@@ -383,6 +388,26 @@
 		} catch (err) {
 			error = err instanceof Error ? err.message : 'Failed to generate course';
 		}
+	}
+
+	async function getPlanningPosition(): Promise<{ lat: number; lng: number }> {
+		userPosition ??= await getCurrentPositionOnce();
+		return userPosition;
+	}
+
+	function handleLoadCourse(event: CustomEvent<OrienteeringCourse>) {
+		if (!isMapReady) {
+			error = 'Map is not ready yet.';
+			return;
+		}
+		rejectControlEdit();
+		if (runActive) stopRun();
+		activeCourse = event.detail;
+		foundControls = new SvelteSet<number>();
+		drawCourse(activeCourse);
+		updateCourseInUrl(activeCourse);
+		map.fitBounds(activeCourse.route, { padding: [60, 60] });
+		error = null;
 	}
 
 	function generateGPX(trail: TrailPoint[]): string {
@@ -2173,7 +2198,13 @@ locationButton.innerHTML = locationSvg.replace('<svg', '<svg width="18" height="
 	});
 </script>
 
-<CoursePlannerModal bind:this={plannerModal} on:plan={handlePlanCourse} />
+<CoursePlannerModal
+	bind:this={plannerModal}
+	{liveloxEnabled}
+	getPosition={getPlanningPosition}
+	on:plan={handlePlanCourse}
+	on:load={handleLoadCourse}
+/>
 
 <div bind:this={mapContainer} class="h-screen w-screen"></div>
 {#if pendingControlEdit}
@@ -2204,6 +2235,16 @@ locationButton.innerHTML = locationSvg.replace('<svg', '<svg width="18" height="
 			>
 				▶ Start run
 			</button>
+			{#if activeCourse.liveloxEventId}
+				<a
+					href={`https://www.livelox.com/Events/Show/${activeCourse.liveloxEventId}`}
+					target="_blank"
+					rel="external noreferrer"
+					class="rounded bg-white/90 px-2 py-0.5 text-sm text-gray-800 underline shadow"
+				>
+					Course from Livelox
+				</a>
+			{/if}
 		{/if}
 		{#if gpxDownloadUrl && !isRecordingTrail}
 			<div class="rounded-lg bg-white/95 px-4 py-2 shadow-lg backdrop-blur-sm">
