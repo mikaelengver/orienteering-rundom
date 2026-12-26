@@ -17,6 +17,7 @@
 	import { generateCourse, type OrienteeringCourse } from '$lib/courseGenerator';
 	import { createRunSounds, type RunSounds } from '$lib/runSounds';
 	import { createSpeedMeter, formatPace } from '$lib/runSpeed';
+	import { createRunTrack, SPEED_COLORS } from '$lib/runTrack';
 	import { faCircleNodes } from '@fortawesome/free-solid-svg-icons';
 
 	type TrailPoint = {
@@ -84,6 +85,7 @@
 	let runAccuracyM: number | null = $state(null);
 	let runDwellMs = $state(0);
 	const runSpeedMeter = createSpeedMeter();
+	const runTrack = createRunTrack();
 	let runSpeedMps: number | null = $state(null);
 	let compass: Compass | undefined;
 	const COMPASS_DENIED_MESSAGE =
@@ -1764,6 +1766,7 @@ locationButton.innerHTML = locationSvg.replace('<svg', '<svg width="18" height="
 			let runUserMarker: CircleMarker | null = null;
 			let runAccuracyCircle: Circle | null = null;
 			let runArrowMarker: Marker | null = null;
+			let runTrackLayers: Polyline[] = [];
 			let runLastPosition: { lat: number; lng: number } | null = null;
 			let runDwellStart: number | null = null;
 			let lastAccuracyM: number | null = null;
@@ -1953,7 +1956,21 @@ locationButton.innerHTML = locationSvg.replace('<svg', '<svg width="18" height="
 			};
 			map.on('rotate', updateRunArrow);
 
+			// Thin line where the runner has been, coloured by speed. It is only on
+			// the map while the position is shown, so a long run costs nothing to
+			// draw the rest of the time.
+			const renderRunTrack = () => {
+				if (runTrackLayers.length === 0) {
+					runTrackLayers = SPEED_COLORS.map(({ color }) =>
+						L.polyline([], { color, weight: 2, opacity: 1, interactive: false }).addTo(map)
+					);
+				}
+				runTrack.lines().forEach((lines, index) => runTrackLayers[index].setLatLngs(lines));
+			};
+
 			const hideRunPosition = () => {
+				for (const layer of runTrackLayers) map.removeLayer(layer);
+				runTrackLayers = [];
 				for (const layer of [runUserMarker, runAccuracyCircle]) {
 					if (layer && map.hasLayer(layer)) map.removeLayer(layer);
 				}
@@ -1964,6 +1981,7 @@ locationButton.innerHTML = locationSvg.replace('<svg', '<svg width="18" height="
 
 			const renderRunPosition = () => {
 				if (!runLastPosition) return;
+				renderRunTrack();
 				const latLng = L.latLng(runLastPosition.lat, runLastPosition.lng);
 				const accuracy = runAccuracyM ?? 0;
 				if (!runAccuracyCircle) {
@@ -2064,6 +2082,7 @@ locationButton.innerHTML = locationSvg.replace('<svg', '<svg width="18" height="
 				setWakeLockEnabled(true);
 				if (runTicker) clearInterval(runTicker);
 				runSpeedMeter.reset();
+				runTrack.reset();
 				runSpeedMps = null;
 				runTicker = setInterval(() => {
 					runSpeedMps = runSpeedMeter.current();
@@ -2166,7 +2185,10 @@ locationButton.innerHTML = locationSvg.replace('<svg', '<svg width="18" height="
 						) {
 							error = null;
 						}
-						if (runActive) runSpeedMeter.add(position);
+						if (runActive && !runFinished) {
+							runSpeedMeter.add(position);
+							runTrack.add(position, runSpeedMeter.current(position.timestamp));
+						}
 						handleRunPosition(latitude, longitude, position.coords.accuracy);
 					},
 					(locationError) => {
@@ -2365,8 +2387,8 @@ locationButton.innerHTML = locationSvg.replace('<svg', '<svg width="18" height="
 					type="button"
 					onclick={() => showRunPosition()}
 					disabled={runPositionVisible}
-					title="Show my position for 5 seconds"
-					aria-label="Show my position for 5 seconds"
+					title="Show my position and track for 5 seconds"
+					aria-label="Show my position and track for 5 seconds"
 					class="rounded-xl bg-blue-600 px-4 text-white disabled:bg-blue-300"
 				>
 					<span class="block text-xl leading-none">◎</span>
