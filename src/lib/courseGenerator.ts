@@ -14,12 +14,14 @@ export interface OrienteeringCourse {
 	goalPoint: ControlPoint;
 	totalDistance: number;
 	route: [number, number][];
+	/** Set when the course was loaded from Livelox, which must be credited. */
+	liveloxEventId?: number;
 }
 
 /**
  * Calculate distance between two lat/lng points in meters
  */
-function getDistance(lat1: number, lng1: number, lat2: number, lng2: number): number {
+export function getDistance(lat1: number, lng1: number, lat2: number, lng2: number): number {
 	const R = 6371000; // Earth's radius in meters
 	const dLat = ((lat2 - lat1) * Math.PI) / 180;
 	const dLng = ((lng2 - lng1) * Math.PI) / 180;

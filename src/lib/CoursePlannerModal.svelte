@@ -1,9 +1,20 @@
 <script lang="ts">
 	import { createEventDispatcher } from 'svelte';
+	import type { OrienteeringCourse } from '$lib/courseGenerator';
+	import LiveloxCoursePicker from '$lib/LiveloxCoursePicker.svelte';
+
+	let {
+		liveloxEnabled,
+		getPosition
+	}: {
+		liveloxEnabled: boolean;
+		getPosition: () => Promise<{ lat: number; lng: number }>;
+	} = $props();
 
 	let isOpen = $state(false);
 	let kilometers = $state(5);
 	let controls = $state(10);
+	let source: 'generate' | 'livelox' = $state('generate');
 
 	const dispatch = createEventDispatcher();
 
@@ -17,6 +28,11 @@
 
 	function handlePlan(start = false) {
 		dispatch('plan', { kilometers, controls, start });
+		closeModal();
+	}
+
+	function handleLiveloxCourse(course: OrienteeringCourse) {
+		dispatch('load', course);
 		closeModal();
 	}
 </script>
@@ -36,47 +52,68 @@
 				<button class="close-button" type="button" onclick={closeModal} aria-label="Close modal">×</button>
 			</div>
 
-			<div class="modal-body">
-				<div class="control-group">
-					<label for="kilometers">Distance: <strong>{kilometers} km</strong></label>
-					<input
-						id="kilometers"
-						type="range"
-						min="1"
-						max="20"
-						bind:value={kilometers}
-						class="slider"
-					/>
-					<div class="range-labels">
-						<span>1 km</span>
-						<span>20 km</span>
+			{#if liveloxEnabled}
+				<div class="source-tabs">
+					<button
+						type="button"
+						aria-pressed={source === 'generate'}
+						onclick={() => (source = 'generate')}>New course</button
+					>
+					<button
+						type="button"
+						aria-pressed={source === 'livelox'}
+						onclick={() => (source = 'livelox')}>From Livelox</button
+					>
+				</div>
+			{/if}
+
+			{#if source === 'livelox'}
+				<div class="modal-body">
+					<LiveloxCoursePicker {getPosition} onselect={handleLiveloxCourse} />
+				</div>
+			{:else}
+				<div class="modal-body">
+					<div class="control-group">
+						<label for="kilometers">Distance: <strong>{kilometers} km</strong></label>
+						<input
+							id="kilometers"
+							type="range"
+							min="1"
+							max="20"
+							bind:value={kilometers}
+							class="slider"
+						/>
+						<div class="range-labels">
+							<span>1 km</span>
+							<span>20 km</span>
+						</div>
+					</div>
+
+					<div class="control-group">
+						<label for="controls">Number of Controls: <strong>{controls}</strong></label>
+						<input
+							id="controls"
+							type="range"
+							min="5"
+							max="20"
+							bind:value={controls}
+							class="slider"
+						/>
+						<div class="range-labels">
+							<span>5 controls</span>
+							<span>20 controls</span>
+						</div>
 					</div>
 				</div>
 
-				<div class="control-group">
-					<label for="controls">Number of Controls: <strong>{controls}</strong></label>
-					<input
-						id="controls"
-						type="range"
-						min="5"
-						max="20"
-						bind:value={controls}
-						class="slider"
-					/>
-					<div class="range-labels">
-						<span>5 controls</span>
-						<span>20 controls</span>
-					</div>
+				<div class="modal-footer">
+					<button class="btn-cancel" type="button" onclick={closeModal}>Cancel</button>
+					<button class="btn-plan" type="button" onclick={() => handlePlan(false)}>Plan Course</button>
+					<button class="btn-plan btn-start" type="button" onclick={() => handlePlan(true)}>
+						Plan &amp; start run
+					</button>
 				</div>
-			</div>
-
-			<div class="modal-footer">
-				<button class="btn-cancel" type="button" onclick={closeModal}>Cancel</button>
-				<button class="btn-plan" type="button" onclick={() => handlePlan(false)}>Plan Course</button>
-				<button class="btn-plan btn-start" type="button" onclick={() => handlePlan(true)}>
-					Plan &amp; start run
-				</button>
-			</div>
+			{/if}
 		</div>
 	</div>
 {/if}
@@ -92,7 +129,8 @@
 		display: flex;
 		align-items: center;
 		justify-content: center;
-		z-index: 1000;
+		/* Above Leaflet's map controls, which use 1000. */
+		z-index: 1100;
 	}
 
 	.modal-backdrop {
@@ -146,6 +184,27 @@
 
 	.close-button:hover {
 		color: #1f2937;
+	}
+
+	.source-tabs {
+		display: flex;
+		gap: 8px;
+		padding: 16px 24px 0;
+	}
+
+	.source-tabs button {
+		flex: 1;
+		padding: 10px;
+		border-radius: 6px;
+		background: #e5e7eb;
+		color: #374151;
+		font-weight: 500;
+		cursor: pointer;
+	}
+
+	.source-tabs button[aria-pressed='true'] {
+		background: #3b82f6;
+		color: white;
 	}
 
 	.modal-body {
