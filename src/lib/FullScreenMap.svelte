@@ -16,6 +16,18 @@
 	import CoursePlannerModal from '$lib/CoursePlannerModal.svelte';
 	import { generateCourse, type OrienteeringCourse } from '$lib/courseGenerator';
 	import { createRunSounds, type RunSounds } from '$lib/runSounds';
+	import {
+		OMAPS_MAX_DETAIL_TILES,
+		createOmapsProjection,
+		omapsTileClipPath,
+		omapsTileKey,
+		omapsTileRect,
+		omapsTileUrl,
+		omapsTileZoom,
+		omapsTilesInArea,
+		type OmapsProjection,
+		type OmapsTile
+	} from '$lib/omapsTiles';
 	import { createSpeedMeter, formatPace } from '$lib/runSpeed';
 	import { createRunTrack, SPEED_COLORS } from '$lib/runTrack';
 	import { faCircleNodes } from '@fortawesome/free-solid-svg-icons';
@@ -184,14 +196,21 @@
 	const LOCATION_MAX_AGE_MS = 5000;
 	const LOCATION_TIMEOUT_MS = 10000;
 	const TRAIL_LOG_INTERVAL_MS = 3000; // Log position every 3 seconds
-	const OMAPS_REFRESH_DEBOUNCE_MS = 160;
+	const OMAPS_REFRESH_INTERVAL_MS = 200;
 	// High-res Omaps overlays kick in at zoom 16 (Web Mercator), so the default
 	// 1:4000 view (about zoom 16.2 in Stockholm) shows the sharp map.
 	const OMAPS_HIGHRES_MIN_ZOOM = 16;
 	const OMAPS_MAX_VISIBLE_OVERLAYS = 12;
 	const OMAPS_LOWRES_OPACITY = 0.5;
 	const OMAPS_HIGHRES_OPACITY = 1;
-	const OMAPS_HIGHRES_IMAGE_BASE_URL = 'https://www.omaps.net/se/Home/MapImage';
+	const OMAPS_RETRY_MS = 15000;
+	// More pixels per CSS pixel than this can't be seen on a map, but cost memory.
+	const OMAPS_MAX_PIXEL_RATIO = 2;
+	const OMAPS_VIEW_MARGIN_PX = 60;
+	const OMAPS_WHOLE_MAP_TILE: OmapsTile = { z: 0, x: 0, y: 0 };
+	// Tiles downloaded ahead for a run, since there may be no signal in the forest.
+	const OMAPS_MAX_PRELOAD_TILES = 100;
+	const OMAPS_PRELOAD_STEP_M = 150;
 	const DOUBLE_TAP_MS = 400;
 
 	let map!: LeafletMap;
@@ -525,188 +544,6 @@ ${trkpts}
 		];
 	}
 
-	/**
-	 * Compute georeferenced corners for an Omaps image using its projection metadata.
-	 *
-	 * Omaps stores a 3x3 affine matrix `M` in `defaultProjection.matrix` that maps
-	 * projected coordinates (X, Y in meters, relative to `defaultProjection.origin`)
-	 * to pixel coordinates of the source image:
-	 *     [px, py, 1]^T = M · [X, Y, 1]^T
-	 * i.e.  px = a*X + b*Y + tx,   py = c*X + d*Y + ty.
-	 *
-	 * We invert this to map clipped image corner pixels back to projected meters,
-	 * then convert meters → lat/lng using a flat-earth tangent-plane approximation
-	 * at the projection origin (sub-meter accurate for typical orienteering maps).
-	 *
-	 * Returns top-left, top-right, and bottom-left lat/lng corners (the order
-	 * required by `L.imageOverlay.rotated`), or `null` if the metadata is missing
-	 * or degenerate.
-	 */
-	function getOmapsRotatedCorners(
-		detail: OMapsMapDetail
-	): { topLeft: [number, number]; topRight: [number, number]; bottomLeft: [number, number] } | null {
-		const defaultProjection = detail.defaultProjection;
-		if (!defaultProjection) return null;
-
-		const matrix = defaultProjection.matrix;
-		const origin = defaultProjection.origin;
-		if (
-			!Array.isArray(matrix)
-			|| matrix.length < 2
-			|| !Array.isArray(matrix[0])
-			|| !Array.isArray(matrix[1])
-			|| matrix[0].length < 3
-			|| matrix[1].length < 3
-		) {
-			return null;
-		}
-		if (!Number.isFinite(origin.latitude) || !Number.isFinite(origin.longitude)) {
-			return null;
-		}
-
-		const a = matrix[0][0];
-		const b = matrix[0][1];
-		const tx = matrix[0][2];
-		const c = matrix[1][0];
-		const d = matrix[1][1];
-		const ty = matrix[1][2];
-
-		const det = a * d - b * c;
-		if (!Number.isFinite(det) || Math.abs(det) < 1e-12) return null;
-
-		const width = detail.width;
-		const height = detail.height;
-		if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) {
-			return null;
-		}
-
-		const left = Math.max(0, detail.leftClipping);
-		const right = Math.max(0, detail.rightClipping);
-		const top = Math.max(0, detail.topClipping);
-		const bottom = Math.max(0, detail.bottomClipping);
-
-		// Clipped image corner pixel coordinates (top-left origin, y-down).
-		const cornerPx = {
-			topLeft: [left, top],
-			topRight: [width - right, top],
-			bottomLeft: [left, height - bottom]
-		} as const;
-
-		// Inverse affine: projected (X, Y) from pixel (px, py).
-		const pixelToProjected = (px: number, py: number): [number, number] => {
-			const dx = px - tx;
-			const dy = py - ty;
-			const X = (d * dx - b * dy) / det;
-			const Y = (-c * dx + a * dy) / det;
-			return [X, Y];
-		};
-
-		// Flat-earth conversion from projected meters (relative to origin) to lat/lng.
-		// Omaps' default projection is a local tangent plane at `origin`, units in metres.
-		const METERS_PER_DEG_LAT = 111320;
-		const cosLat = Math.cos((origin.latitude * Math.PI) / 180);
-		const metersPerDegLng = METERS_PER_DEG_LAT * cosLat;
-		if (metersPerDegLng <= 0 || !Number.isFinite(metersPerDegLng)) return null;
-
-		const projectedToLatLng = (X: number, Y: number): [number, number] => {
-			const lat = origin.latitude + Y / METERS_PER_DEG_LAT;
-			const lng = origin.longitude + X / metersPerDegLng;
-			return [lat, lng];
-		};
-
-		const toCorner = ([px, py]: readonly [number, number]): [number, number] => {
-			const [X, Y] = pixelToProjected(px, py);
-			return projectedToLatLng(X, Y);
-		};
-
-		const topLeft = toCorner(cornerPx.topLeft);
-		const topRight = toCorner(cornerPx.topRight);
-		const bottomLeft = toCorner(cornerPx.bottomLeft);
-
-		if (
-			!Number.isFinite(topLeft[0]) || !Number.isFinite(topLeft[1])
-			|| !Number.isFinite(topRight[0]) || !Number.isFinite(topRight[1])
-			|| !Number.isFinite(bottomLeft[0]) || !Number.isFinite(bottomLeft[1])
-		) {
-			return null;
-		}
-
-		return { topLeft, topRight, bottomLeft };
-	}
-
-	/**
-	 * Builds a CSS `clip-path: polygon(...)` string in image-pixel coordinates
-	 * for an Omaps polygon shape (the orange outline visible on omaps.net that
-	 * crops away the white border of each map). The polygon vertices arrive as
-	 * lat/lng, and we use the same forward projection (flat-earth tangent plane
-	 * → projection matrix) as `getOmapsRotatedCorners` to map them into the
-	 * image's natural pixel space. `clip-path` is applied to the `<img>` element
-	 * before the rotated-overlay plugin's CSS transform, so the clipped shape is
-	 * carried through the rotation/scaling automatically.
-	 *
-	 * Values are emitted as percentages of `detail.width`/`detail.height` so the
-	 * clip scales correctly regardless of the rendered image's actual pixel
-	 * dimensions — important because the projection matrix is sometimes
-	 * calibrated against the smallest thumbnail size (e.g. 32×24) while the
-	 * MapImage endpoint returns a much larger image.
-	 */
-	function getOmapsPolygonClipPath(
-		detail: OMapsMapDetail,
-		polygonShape: ReadonlyArray<readonly [number, number]>
-	): string | null {
-		if (polygonShape.length < 3) return null;
-		const defaultProjection = detail.defaultProjection;
-		if (!defaultProjection) return null;
-
-		const matrix = defaultProjection.matrix;
-		if (
-			!Array.isArray(matrix)
-			|| matrix.length < 2
-			|| !Array.isArray(matrix[0])
-			|| !Array.isArray(matrix[1])
-			|| matrix[0].length < 3
-			|| matrix[1].length < 3
-		) {
-			return null;
-		}
-
-		const width = detail.width;
-		const height = detail.height;
-		if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) {
-			return null;
-		}
-
-		const a = matrix[0][0];
-		const b = matrix[0][1];
-		const tx = matrix[0][2];
-		const c = matrix[1][0];
-		const d = matrix[1][1];
-		const ty = matrix[1][2];
-
-		const origin = defaultProjection.origin;
-		if (!Number.isFinite(origin.latitude) || !Number.isFinite(origin.longitude)) return null;
-
-		const METERS_PER_DEG_LAT = 111320;
-		const cosLat = Math.cos((origin.latitude * Math.PI) / 180);
-		const metersPerDegLng = METERS_PER_DEG_LAT * cosLat;
-		if (!Number.isFinite(metersPerDegLng) || metersPerDegLng <= 0) return null;
-
-		const parts: string[] = [];
-		for (const [lat, lng] of polygonShape) {
-			if (!Number.isFinite(lat) || !Number.isFinite(lng)) return null;
-			const X = (lng - origin.longitude) * metersPerDegLng;
-			const Y = (lat - origin.latitude) * METERS_PER_DEG_LAT;
-			const px = a * X + b * Y + tx;
-			const py = c * X + d * Y + ty;
-			if (!Number.isFinite(px) || !Number.isFinite(py)) return null;
-			const xPct = (px / width) * 100;
-			const yPct = (py / height) * 100;
-			parts.push(`${xPct.toFixed(4)}% ${yPct.toFixed(4)}%`);
-		}
-
-		return `polygon(${parts.join(', ')})`;
-	}
-
 	onMount(() => {
 		runSounds = createRunSounds();
 		let locationWatchId: number | null = null;
@@ -837,9 +674,18 @@ ${trkpts}
 			let omapsPolygonShapesRequest: Promise<Map<number, Array<[number, number]>>> | null = null;
 			const omapsDetailsById = new SvelteMap<number, OMapsMapDetail | null>();
 			const omapsDetailRequestsById = new SvelteMap<number, Promise<OMapsMapDetail | null>>();
-			const omapsOverlaysById = new SvelteMap<number, ImageOverlay>();
-			const omapsOverlayUrls = new SvelteMap<number, string>();
-			const omapsOverlayKinds = new SvelteMap<number, 'rotated' | 'axis'>();
+			// Low-res thumbnails, shown until the whole-map tile has loaded.
+			const omapsThumbnailsById = new SvelteMap<number, ImageOverlay>();
+			type TiledOmap = {
+				projection: OmapsProjection;
+				tiles: Map<string, ImageOverlay>;
+				failedAt: Map<string, number>;
+			};
+			const omapsTiledById = new SvelteMap<number, TiledOmap>();
+			// Visible maps from the bottom to the top.
+			let omapsStack: number[] = [];
+			let omapsRefreshRun = 0;
+			let omapsPreload: AbortController | null = null;
 
 			// Initialize map centered on the requested location in Älvsjö
 			map = L.map(mapContainer, {
@@ -902,13 +748,103 @@ ${trkpts}
 			omapsCompositeLayer.addTo(map);
 			map.invalidateSize();
 
-			const clearOmapsOverlays = () => {
-				for (const overlay of omapsOverlaysById.values()) {
-					omapsOverlayGroup.removeLayer(overlay);
+			const removeOmapsImage = (overlay: ImageOverlay) => {
+				const element = overlay.getElement();
+				const image = element?.querySelector('img') ?? (element as HTMLImageElement | undefined);
+				omapsOverlayGroup.removeLayer(overlay);
+				if (!image) return;
+				// Safari keeps the unpacked picture of a removed image for a long
+				// time, unless the image is pointed at something else.
+				image.onload = null;
+				image.onerror = null;
+				image.src = L.Util.emptyImageUrl;
+			};
+
+			const removeOmap = (id: number) => {
+				const thumbnail = omapsThumbnailsById.get(id);
+				if (thumbnail) removeOmapsImage(thumbnail);
+				omapsThumbnailsById.delete(id);
+				for (const tile of omapsTiledById.get(id)?.tiles.values() ?? []) removeOmapsImage(tile);
+				omapsTiledById.delete(id);
+			};
+
+			const applyOmapsStack = () => {
+				omapsStack.forEach((id, index) => {
+					// Course lines share this pane, with z-index 200.
+					const zIndex = index * 2 + 1;
+					omapsThumbnailsById.get(id)?.setZIndex(zIndex);
+					for (const [key, tile] of omapsTiledById.get(id)?.tiles ?? []) {
+						tile.setZIndex(key === omapsTileKey(OMAPS_WHOLE_MAP_TILE) ? zIndex : zIndex + 1);
+					}
+				});
+			};
+
+			// Tap on a map to raise it above the ones that overlap it. Course
+			// markers stay above all maps, so they still get the taps first.
+			const raiseOmap = (id: number) => {
+				omapsStack = [...omapsStack.filter((other) => other !== id), id];
+				applyOmapsStack();
+				scheduleOmapsOverlayRefresh();
+			};
+
+			const omapsImageOptions = {
+				interactive: true,
+				bubblingMouseEvents: false,
+				className: 'omaps-image-overlay'
+			};
+
+			const addOmapsTile = (id: number, map: TiledOmap, tile: OmapsTile) => {
+				const key = omapsTileKey(tile);
+				if (map.tiles.has(key)) return;
+				if (Date.now() - (map.failedAt.get(key) ?? -Infinity) < OMAPS_RETRY_MS) return;
+
+				const { left, top, right, bottom } = omapsTileRect(map.projection, tile);
+				const overlay = (
+					L.imageOverlay as unknown as {
+						rotated: (
+							url: string,
+							topLeft: [number, number],
+							topRight: [number, number],
+							bottomLeft: [number, number],
+							options: L.ImageOverlayOptions
+						) => ImageOverlay;
+					}
+				).rotated(
+					omapsTileUrl(id, tile),
+					map.projection.toLatLng(left, top),
+					map.projection.toLatLng(right, top),
+					map.projection.toLatLng(left, bottom),
+					{ ...omapsImageOptions, opacity: OMAPS_HIGHRES_OPACITY }
+				);
+				overlay.on('click', () => raiseOmap(id));
+				overlay.addTo(omapsOverlayGroup);
+				map.tiles.set(key, overlay);
+
+				const image = overlay.getElement()?.querySelector('img');
+				if (!image) return;
+				image.style.clipPath = omapsTileClipPath(
+					map.projection,
+					tile,
+					omapsPolygonShapes?.get(id)
+				);
+				image.onerror = () => {
+					map.failedAt.set(key, Date.now());
+					map.tiles.delete(key);
+					removeOmapsImage(overlay);
+					setTimeout(scheduleOmapsOverlayRefresh, OMAPS_RETRY_MS);
+				};
+				if (tile.z === 0) {
+					overlay.on('load', () => {
+						omapsHighResLoaded.add(id);
+						scheduleOmapsOverlayRefresh();
+					});
 				}
-				omapsOverlaysById.clear();
-				omapsOverlayUrls.clear();
-				omapsOverlayKinds.clear();
+			};
+
+			const clearOmapsOverlays = () => {
+				omapsRefreshRun += 1;
+				for (const id of omapsStack) removeOmap(id);
+				omapsStack = [];
 				omapsDetailsById.clear();
 				omapsDetailRequestsById.clear();
 				if (omapsRefreshTimeout) {
@@ -1108,160 +1044,71 @@ ${trkpts}
 			const refreshOmapsOverlays = async () => {
 				if (!isOmapsLayerActive) return;
 
-				const mapBounds = map.getBounds();
-				const viewport = {
-					south: mapBounds.getSouth(),
-					north: mapBounds.getNorth(),
-					west: mapBounds.getWest(),
-					east: mapBounds.getEast()
-				};
+				const run = ++omapsRefreshRun;
+				const isOutdated = () => run !== omapsRefreshRun || !isOmapsLayerActive;
 
 				try {
-					const zoom = map.getZoom();
 					const polygons = await loadOmapsPolygons();
-					const visiblePolygons = polygons
-						.filter((polygon) => polygon.hasImage && boundsOverlap(viewport, polygon))
-						.sort((a, b) => a.area - b.area)
-						.slice(0, OMAPS_MAX_VISIBLE_OVERLAYS);
+					if (isOutdated()) return;
 
-					const zoomHighRes = zoom >= OMAPS_HIGHRES_MIN_ZOOM;
-					const wantsHighRes = (id: number) => zoomHighRes || omapsHighResLoaded.has(id);
-					const useHighRes = visiblePolygons.some((polygon) => wantsHighRes(polygon.id));
-					const detailsById: Record<number, OMapsMapDetail | null> = {};
-					let polygonShapesById: Map<number, Array<[number, number]>> | null = null;
-					if (useHighRes) {
-						const [, shapes] = await Promise.all([
-							Promise.all(
-								visiblePolygons.filter((polygon) => wantsHighRes(polygon.id)).map(async (polygon) => {
-									detailsById[polygon.id] = await loadOmapsMapDetail(polygon.id);
-								})
-							),
+					const zoom = map.getZoom();
+					const bounds = map.getBounds();
+					const viewport = {
+						south: bounds.getSouth(),
+						north: bounds.getNorth(),
+						west: bounds.getWest(),
+						east: bounds.getEast()
+					};
+					const visible = findOmaps(polygons, viewport);
+					const tiledIds = visible
+						.map((polygon) => polygon.id)
+						.filter((id) => zoom >= OMAPS_HIGHRES_MIN_ZOOM || omapsHighResLoaded.has(id));
+					if (tiledIds.length > 0) {
+						await Promise.all([
+							...tiledIds.map(loadOmapsMapDetail),
 							loadOmapsPolygonShapes().catch(() => null)
 						]);
-						polygonShapesById = shapes;
+						if (isOutdated()) return;
 					}
 
-					const visibleIds = new SvelteSet<number>();
-					for (const polygon of visiblePolygons) {
-						visibleIds.add(polygon.id);
-						const useHighRes = wantsHighRes(polygon.id);
-						const detail = useHighRes ? (detailsById[polygon.id] ?? null) : null;
-						// For high-res rendering, prefer the MapImage endpoint over the blob `url`
-						// in the metadata. The blob `url` points to the stored image at the
-						// metadata's `width`/`height` (matches the largest thumbnail, e.g. 858×1024)
-						// and looks blurry when zoomed. The MapImage endpoint serves a crisp
-						// full-DPI render at the same pixel dimensions, so the projection matrix
-						// (calibrated against width/height) still applies exactly.
-						const imageUrl =
-							useHighRes
-								? `${OMAPS_HIGHRES_IMAGE_BASE_URL}/${polygon.id}`
-								: polygon.largeThumbnailUrl;
-						const opacity = useHighRes ? OMAPS_HIGHRES_OPACITY : OMAPS_LOWRES_OPACITY;
+					const visibleIds = visible.map((polygon) => polygon.id);
+					for (const id of omapsStack) if (!visibleIds.includes(id)) removeOmap(id);
+					omapsStack = [
+						...omapsStack.filter((id) => visibleIds.includes(id)),
+						...visibleIds.filter((id) => !omapsStack.includes(id))
+					];
 
-						// Prefer projection-matrix-based rotated georeferencing when metadata is
-						// available. Falls back to axis-aligned bounds (polygon bbox) otherwise.
-						const corners = useHighRes && detail ? getOmapsRotatedCorners(detail) : null;
-						const kind: 'rotated' | 'axis' = corners ? 'rotated' : 'axis';
-						const polygonShape =
-							useHighRes && detail && polygonShapesById
-								? polygonShapesById.get(polygon.id) ?? null
-								: null;
-						const clipPath =
-							kind === 'rotated' && detail && polygonShape
-								? getOmapsPolygonClipPath(detail, polygonShape)
-								: null;
-
-						let existing = omapsOverlaysById.get(polygon.id);
-						// Overlay kind changed (rotated <-> axis) — recreate from scratch.
-						if (existing && omapsOverlayKinds.get(polygon.id) !== kind) {
-							omapsOverlayGroup.removeLayer(existing);
-							omapsOverlaysById.delete(polygon.id);
-							omapsOverlayUrls.delete(polygon.id);
-							omapsOverlayKinds.delete(polygon.id);
-							existing = undefined;
+					for (const polygon of visible) {
+						const { id } = polygon;
+						let tiled = omapsTiledById.get(id);
+						if (!tiled && tiledIds.includes(id)) {
+							const detail = omapsDetailsById.get(id);
+							const projection = detail ? createOmapsProjection(detail) : null;
+							if (projection) {
+								tiled = { projection, tiles: new SvelteMap(), failedAt: new SvelteMap() };
+								omapsTiledById.set(id, tiled);
+							}
 						}
+						if (tiled) addOmapsTile(id, tiled, OMAPS_WHOLE_MAP_TILE);
 
-						if (existing) {
-							if (omapsOverlayUrls.get(polygon.id) !== imageUrl) {
-								existing.setUrl(imageUrl);
-								omapsOverlayUrls.set(polygon.id, imageUrl);
-							}
-							if (kind === 'rotated' && corners) {
-								(existing as unknown as {
-									reposition: (
-										tl: [number, number],
-										tr: [number, number],
-										bl: [number, number]
-									) => void;
-								}).reposition(corners.topLeft, corners.topRight, corners.bottomLeft);
-							} else {
-								existing.setBounds(L.latLngBounds(...getOmapsAxisAlignedBounds(polygon)));
-							}
-							existing.setOpacity(opacity);
-							const existingImg = existing.getElement();
-							if (existingImg instanceof HTMLElement) {
-								existingImg.style.clipPath = clipPath ?? '';
-							}
-							continue;
-						}
-
-						let overlay: ImageOverlay;
-						if (kind === 'rotated' && corners) {
-							overlay = (
-								L.imageOverlay as unknown as {
-									rotated: (
-										url: string,
-										tl: [number, number],
-										tr: [number, number],
-										bl: [number, number],
-										opts: L.ImageOverlayOptions
-									) => ImageOverlay;
-								}
-							).rotated(imageUrl, corners.topLeft, corners.topRight, corners.bottomLeft, {
-								opacity,
-								interactive: true,
-								bubblingMouseEvents: false,
-								className: 'omaps-image-overlay'
-							});
-						} else {
-							const bounds = L.latLngBounds(...getOmapsAxisAlignedBounds(polygon));
-							overlay = L.imageOverlay(imageUrl, bounds, {
-								opacity,
-								interactive: true,
-								bubblingMouseEvents: false,
-								className: 'omaps-image-overlay'
-							});
-						}
-						// Tap/click on an Omaps overlay raises it above its siblings so the
-						// user can surface a particular map when several overlap. Course
-						// markers stay above all overlays (marker pane z-index 600 > overlay
-						// pane 400), so they continue to receive clicks first.
-						overlay.on('click', () => {
-							overlay.bringToFront();
-						});
-						const overlayId = polygon.id;
-						overlay.on('load', () => {
-							if (omapsOverlayUrls.get(overlayId)?.startsWith(OMAPS_HIGHRES_IMAGE_BASE_URL)) {
-								omapsHighResLoaded.add(overlayId);
-							}
-						});
-						overlay.addTo(omapsOverlayGroup);
-						omapsOverlaysById.set(polygon.id, overlay);
-						omapsOverlayUrls.set(polygon.id, imageUrl);
-						omapsOverlayKinds.set(polygon.id, kind);
-						const newImg = overlay.getElement();
-						if (newImg instanceof HTMLElement) {
-							newImg.style.clipPath = clipPath ?? '';
+						const thumbnail = omapsThumbnailsById.get(id);
+						if (tiled && omapsHighResLoaded.has(id)) {
+							if (thumbnail) removeOmapsImage(thumbnail);
+							omapsThumbnailsById.delete(id);
+						} else if (!thumbnail) {
+							const overlay = L.imageOverlay(
+								polygon.largeThumbnailUrl,
+								L.latLngBounds(...getOmapsAxisAlignedBounds(polygon)),
+								{ ...omapsImageOptions, opacity: OMAPS_LOWRES_OPACITY }
+							);
+							overlay.on('click', () => raiseOmap(id));
+							overlay.addTo(omapsOverlayGroup);
+							omapsThumbnailsById.set(id, overlay);
 						}
 					}
 
-					for (const [id, overlay] of omapsOverlaysById) {
-						if (visibleIds.has(id)) continue;
-						omapsOverlayGroup.removeLayer(overlay);
-						omapsOverlaysById.delete(id);
-						omapsOverlayUrls.delete(id);
-						omapsOverlayKinds.delete(id);
-					}
+					refreshOmapsDetailTiles(zoom);
+					applyOmapsStack();
 				} catch {
 					if (!error) {
 						error = 'Could not load Omaps overlays.';
@@ -1269,14 +1116,129 @@ ${trkpts}
 				}
 			};
 
-			const scheduleOmapsOverlayRefresh = () => {
-				if (!isOmapsLayerActive) return;
-				if (omapsRefreshTimeout) {
-					clearTimeout(omapsRefreshTimeout);
+			// Sharp tiles for the part of each map that is on screen. The maps on
+			// top come first, because the number of tiles is limited to save memory.
+			const refreshOmapsDetailTiles = (zoom: number) => {
+				const size = map.getSize();
+				const low = -OMAPS_VIEW_MARGIN_PX;
+				const corners = [
+					[low, low],
+					[size.x - low, low],
+					[size.x - low, size.y - low],
+					[low, size.y - low]
+				].map(([x, y]): [number, number] => {
+					const { lat, lng } = map.containerPointToLatLng([x, y]);
+					return [lat, lng];
+				});
+				const pixelsPerMeter = getOmapsPixelsPerMeter(zoom, map.getCenter().lat);
+
+				let tilesLeft = OMAPS_MAX_DETAIL_TILES;
+				for (const id of [...omapsStack].reverse()) {
+					const tiled = omapsTiledById.get(id);
+					if (!tiled) continue;
+					// Wait for the whole-map tile, which makes the server fetch the map.
+					const z = omapsHighResLoaded.has(id)
+						? omapsTileZoom(tiled.projection, pixelsPerMeter)
+						: 0;
+					const wanted =
+						z > 0 ? omapsTilesInArea(tiled.projection, z, corners).slice(0, tilesLeft) : [];
+					tilesLeft -= wanted.length;
+
+					const wantedKeys = [OMAPS_WHOLE_MAP_TILE, ...wanted].map(omapsTileKey);
+					for (const [key, overlay] of tiled.tiles) {
+						if (wantedKeys.includes(key)) continue;
+						tiled.tiles.delete(key);
+						removeOmapsImage(overlay);
+					}
+					for (const tile of wanted) addOmapsTile(id, tiled, tile);
 				}
+			};
+
+			const getOmapsPixelsPerMeter = (zoom: number, lat: number) =>
+				Math.min(window.devicePixelRatio || 1, OMAPS_MAX_PIXEL_RATIO) / metersPerPixel(zoom, lat);
+
+			const findOmaps = (
+				polygons: OMapsPolygon[],
+				area: { south: number; north: number; west: number; east: number }
+			) =>
+				polygons
+					.filter((polygon) => polygon.hasImage && boundsOverlap(area, polygon))
+					.sort((a, b) => a.area - b.area)
+					.slice(0, OMAPS_MAX_VISIBLE_OVERLAYS);
+
+			// Download the maps along the course before they are needed. The tiles
+			// go to the browser's cache and are not unpacked, so they take no memory.
+			const preloadOmapsForCourse = async (course: OrienteeringCourse) => {
+				omapsPreload?.abort();
+				if (!isOmapsLayerActive) return;
+				const preload = new AbortController();
+				omapsPreload = preload;
+
+				const zoom = zoomForScale(DEFAULT_MAP_SCALE, course.startPoint.lat);
+				const size = map.getSize();
+				const radiusM =
+					(Math.hypot(size.x, size.y) / 2) * metersPerPixel(zoom, course.startPoint.lat);
+				const points = course.route.slice(1).flatMap(([lat, lng], i) => {
+					const [fromLat, fromLng] = course.route[i];
+					const length = L.latLng(fromLat, fromLng).distanceTo([lat, lng]);
+					const steps = Math.max(1, Math.ceil(length / OMAPS_PRELOAD_STEP_M));
+					return Array.from({ length: steps + 1 }, (_, step) => ({
+						lat: fromLat + ((lat - fromLat) * step) / steps,
+						lng: fromLng + ((lng - fromLng) * step) / steps
+					}));
+				});
+
+				try {
+					const polygons = await loadOmapsPolygons();
+					const urls: string[] = [];
+					for (const { lat, lng } of points) {
+						const dLat = radiusM / 111320;
+						const dLng = dLat / Math.cos((lat * Math.PI) / 180);
+						const [south, north, west, east] = [lat - dLat, lat + dLat, lng - dLng, lng + dLng];
+						const corners: [number, number][] = [
+							[north, west],
+							[north, east],
+							[south, east],
+							[south, west]
+						];
+						for (const { id } of findOmaps(polygons, { south, north, west, east })) {
+							const detail = await loadOmapsMapDetail(id);
+							const projection = detail ? createOmapsProjection(detail) : null;
+							if (!projection) continue;
+							const z = omapsTileZoom(projection, getOmapsPixelsPerMeter(zoom, lat));
+							const tiles = z > 0 ? omapsTilesInArea(projection, z, corners) : [];
+							for (const tile of [OMAPS_WHOLE_MAP_TILE, ...tiles]) {
+								const url = omapsTileUrl(id, tile);
+								if (!urls.includes(url)) urls.push(url);
+							}
+						}
+						if (preload.signal.aborted) return;
+						if (urls.length >= OMAPS_MAX_PRELOAD_TILES) break;
+					}
+
+					const queue = urls.slice(0, OMAPS_MAX_PRELOAD_TILES);
+					const worker = async () => {
+						for (let url = queue.shift(); url; url = queue.shift()) {
+							if (preload.signal.aborted) return;
+							const response = await fetch(url, { signal: preload.signal }).catch(() => null);
+							// Read to the end, or the browser won't cache it.
+							await response?.arrayBuffer().catch(() => null);
+						}
+					};
+					await Promise.all([worker(), worker()]);
+				} catch {
+					// Only a head start: the map loads what it needs anyway.
+				}
+			};
+
+			// At most one refresh per interval. The map moves on every frame while
+			// it turns to the next leg, so waiting for it to stop would take seconds.
+			const scheduleOmapsOverlayRefresh = () => {
+				if (!isOmapsLayerActive || omapsRefreshTimeout) return;
 				omapsRefreshTimeout = setTimeout(() => {
+					omapsRefreshTimeout = null;
 					void refreshOmapsOverlays();
-				}, OMAPS_REFRESH_DEBOUNCE_MS);
+				}, OMAPS_REFRESH_INTERVAL_MS);
 			};
 
 			// Create layer control
@@ -2098,9 +2060,11 @@ locationButton.innerHTML = locationSvg.replace('<svg', '<svg width="18" height="
 				showCurrentLeg();
 				updateRunTarget();
 				error = null;
+				void preloadOmapsForCourse(course);
 			};
 
 			stopRun = () => {
+				omapsPreload?.abort();
 				cancelManualHold();
 				runActive = false;
 				runFinished = false;
@@ -2118,6 +2082,7 @@ locationButton.innerHTML = locationSvg.replace('<svg', '<svg width="18" height="
 				if (activeCourse) drawCourse(activeCourse);
 			};
 			stopRunTicker = () => {
+				omapsPreload?.abort();
 				if (runTicker) clearInterval(runTicker);
 				runTicker = null;
 				cancelLegAnimation();
