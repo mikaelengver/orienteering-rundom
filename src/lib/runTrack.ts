@@ -10,6 +10,9 @@ export const SPEED_COLORS = [
 	{ minKmh: 12, color: '#00a000' } // green
 ] as const;
 
+/** One list of lines for each entry in SPEED_COLORS. */
+export type RunTrackLines = LatLngTuple[][][];
+
 // Smaller moves are GPS noise, such as when standing still.
 const MIN_STEP_M = 3;
 // Less certain fixes would draw spikes across the map.
@@ -33,7 +36,7 @@ function speedColorIndex(speedMps: number): number {
 
 export function createRunTrack() {
 	// One list of lines per speed colour, so the map needs only one layer each.
-	let lines: LatLngTuple[][][] = [];
+	let lines: RunTrackLines = [];
 	let lastPoint: LatLngTuple | null = null;
 	let lastFixTime = 0;
 	let lastColor = -1;

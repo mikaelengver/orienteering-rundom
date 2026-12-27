@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { onMount } from 'svelte';
+	import { onMount, tick } from 'svelte';
 	import { SvelteMap, SvelteSet } from 'svelte/reactivity';
 	import type {
 		Circle,
@@ -15,6 +15,13 @@
 	import Compass from '$lib/Compass.svelte';
 	import CoursePlannerModal from '$lib/CoursePlannerModal.svelte';
 	import { generateCourse, type OrienteeringCourse } from '$lib/courseGenerator';
+	import {
+		createCourseImage,
+		TRACK_OUTLINE_COLOR,
+		type Bounds,
+		type CourseImageOmap
+	} from '$lib/courseImage';
+	import RunResult from '$lib/RunResult.svelte';
 	import { createRunSounds, type RunSounds } from '$lib/runSounds';
 	import {
 		OMAPS_MAX_DETAIL_TILES,
@@ -93,6 +100,13 @@
 	let runActive = $state(false);
 	let runFinished = $state(false);
 	let runNextIndex = $state(1);
+	let runStartedAt = 0;
+	let runFinishedAt = $state(0);
+	let runSummary = $state('');
+	let runPanel: HTMLDivElement | undefined = $state();
+	let createRunImage = $state<(signal: AbortSignal) => Promise<Blob>>(() =>
+		Promise.reject(new Error('Map is not ready yet.'))
+	);
 	let runDistanceM: number | null = $state(null);
 	let runAccuracyM: number | null = $state(null);
 	let runDwellMs = $state(0);
@@ -139,6 +153,14 @@
 		// Two significant figures: 1:4 000, 1:5 600, 1:12 000.
 		const magnitude = 10 ** Math.max(0, Math.floor(Math.log10(scale)) - 1);
 		return `1:${(Math.round(scale / magnitude) * magnitude).toLocaleString('sv-SE')}`;
+	}
+
+	function formatDuration(ms: number) {
+		const seconds = Math.round(ms / 1000);
+		const pad = (value: number) => String(value).padStart(2, '0');
+		const hours = Math.floor(seconds / 3600);
+		const minutes = Math.floor(seconds / 60) % 60;
+		return `${hours > 0 ? `${hours}:${pad(minutes)}` : minutes}:${pad(seconds % 60)}`;
 	}
 
 	// Manual punch: the button must be held for the same 3 s as the GPS dwell,
@@ -1062,7 +1084,10 @@ ${trkpts}
 					const visible = findOmaps(polygons, viewport);
 					const tiledIds = visible
 						.map((polygon) => polygon.id)
-						.filter((id) => zoom >= OMAPS_HIGHRES_MIN_ZOOM || omapsHighResLoaded.has(id));
+						.filter(
+							(id) =>
+								zoom >= OMAPS_HIGHRES_MIN_ZOOM || runFinished || omapsHighResLoaded.has(id)
+						);
 					if (tiledIds.length > 0) {
 						await Promise.all([
 							...tiledIds.map(loadOmapsMapDetail),
@@ -1165,6 +1190,24 @@ ${trkpts}
 					.filter((polygon) => polygon.hasImage && boundsOverlap(area, polygon))
 					.sort((a, b) => a.area - b.area)
 					.slice(0, OMAPS_MAX_VISIBLE_OVERLAYS);
+
+			// The maps for a picture of the area, the one on top first.
+			const getOmapsForImage = async (area: Bounds): Promise<CourseImageOmap[]> => {
+				const [polygons, outlines] = await Promise.all([
+					loadOmapsPolygons(),
+					loadOmapsPolygonShapes().catch(() => null)
+				]);
+				// Maps on screen keep their order there; the others go below them.
+				const ids = findOmaps(polygons, area)
+					.map(({ id }) => id)
+					.sort((a, b) => omapsStack.indexOf(b) - omapsStack.indexOf(a));
+				const details = await Promise.all(ids.map(loadOmapsMapDetail));
+				return ids.flatMap((id, i) => {
+					const detail = details[i];
+					const projection = detail && createOmapsProjection(detail);
+					return projection ? [{ id, projection, outline: outlines?.get(id) ?? null }] : [];
+				});
+			};
 
 			// Download the maps along the course before they are needed. The tiles
 			// go to the browser's cache and are not unpacked, so they take no memory.
@@ -1555,6 +1598,39 @@ locationButton.innerHTML = locationSvg.replace('<svg', '<svg width="18" height="
 				wakeLockControl.addTo(map);
 			}
 
+			// The background for a picture: the layer that is shown on the map.
+			const getBackground = () =>
+				map.hasLayer(stockholmLayer)
+					? MAP_CONFIGS.stockholmGra
+					: map.hasLayer(cyclosmLayer)
+						? MAP_CONFIGS.cyclosm
+						: MAP_CONFIGS.osm;
+			const getBackgroundAttribution = () =>
+				getBackground().attribution.replaceAll('&copy;', '©');
+			const getBackgroundTileUrl = (z: number, x: number, y: number) => {
+				const { url } = getBackground();
+				if (url !== MAP_CONFIGS.stockholmGra.url) {
+					return L.Util.template(url, { z, x, y });
+				}
+				const side = EARTH_CIRCUMFERENCE_M / 2 ** z;
+				const west = x * side - EARTH_CIRCUMFERENCE_M / 2;
+				const north = EARTH_CIRCUMFERENCE_M / 2 - y * side;
+				const query = new URLSearchParams({
+					service: 'WMS',
+					request: 'GetMap',
+					version: '1.1.1',
+					layers: '',
+					styles: '',
+					format: 'image/png',
+					transparent: 'false',
+					srs: 'EPSG:3857',
+					width: '512',
+					height: '512',
+					bbox: [west, north - side, west + side, north].join(',')
+				});
+				return `${url}?${query}`;
+			};
+
 			map.on('baselayerchange', (event: LeafletEvent & { layer: Layer }) => {
 				isOmapsLayerActive = event.layer === omapsCompositeLayer;
 				if (isOmapsLayerActive) {
@@ -1563,6 +1639,8 @@ locationButton.innerHTML = locationSvg.replace('<svg', '<svg width="18" height="
 					clearOmapsOverlays();
 				}
 			});
+
+			let runTrackLayers: Polyline[] = [];
 
 			// Draw course on map
 			const drawCourseImpl = (course: OrienteeringCourse) => {
@@ -1601,13 +1679,13 @@ locationButton.innerHTML = locationSvg.replace('<svg', '<svg width="18" height="
 					const clippedTo = L.point(toPt.x - ux * toRadius, toPt.y - uy * toRadius);
 
 					const legActive = runActive && !runFinished && i === runNextIndex - 1;
-					const legDone = runActive && (runFinished || i < runNextIndex - 1);
+					const legDone = runActive && !runFinished && i < runNextIndex - 1;
 					const segment = L.polyline(
 						[map.layerPointToLatLng(clippedFrom), map.layerPointToLatLng(clippedTo)],
 						{
 							color: legDone ? '#9ca3af' : '#ec4899',
 							weight: legActive ? 4 : 3,
-							opacity: runActive && !legActive ? 0.6 : 0.9,
+							opacity: runActive && !runFinished && !legActive ? 0.6 : 0.9,
 							dashArray: '',
 							className: 'course-route'
 						}
@@ -1638,7 +1716,8 @@ locationButton.innerHTML = locationSvg.replace('<svg', '<svg width="18" height="
 					const isFound = foundControls.has(control.index);
 					const marker = L.circleMarker([control.lat, control.lng], {
 						radius: 12,
-						color: isFound ? '#16a34a' : '#ec4899',
+						// All are found after the finish, so show the plain course then.
+						color: isFound && !runFinished ? '#16a34a' : '#ec4899',
 						fillColor: 'transparent',
 						fillOpacity: 0,
 						weight: 3,
@@ -1719,6 +1798,9 @@ locationButton.innerHTML = locationSvg.replace('<svg', '<svg width="18" height="
 					punchZone.addTo(map);
 					drawnCourseLayers.push(punchZone);
 				}
+
+				// The finished run lies on top of the course.
+				for (const layer of runTrackLayers) layer.bringToFront();
 			};
 
 			// Assign drawCourse to outer scope
@@ -1728,7 +1810,6 @@ locationButton.innerHTML = locationSvg.replace('<svg', '<svg width="18" height="
 			let runUserMarker: CircleMarker | null = null;
 			let runAccuracyCircle: Circle | null = null;
 			let runArrowMarker: Marker | null = null;
-			let runTrackLayers: Polyline[] = [];
 			let runLastPosition: { lat: number; lng: number } | null = null;
 			let runDwellStart: number | null = null;
 			let lastAccuracyM: number | null = null;
@@ -1871,6 +1952,9 @@ locationButton.innerHTML = locationSvg.replace('<svg', '<svg width="18" height="
 				if (isFinish) {
 					runFinished = true;
 					runDistanceM = null;
+					runFinishedAt = Date.now();
+					const kilometers = (course.totalDistance / 1000).toFixed(1);
+					runSummary = `${kilometers} km course · ${formatDuration(runFinishedAt - runStartedAt)}`;
 				} else {
 					runNextIndex = index + 1;
 				}
@@ -1879,9 +1963,60 @@ locationButton.innerHTML = locationSvg.replace('<svg', '<svg width="18" height="
 				if (!isFinish) {
 					showCurrentLeg(RUN_LEG_TRANSITION_MS);
 					updateRunTarget();
+				} else {
+					void showFinishedRun();
 				}
 			};
 			punchCurrentControl = punchControl;
+
+			const getFinishedRunBounds = (course: OrienteeringCourse) =>
+				L.latLngBounds([...course.route, ...runTrack.lines().flat(2)]);
+
+			// The whole course with north up, and the way the runner took.
+			const showFinishedRun = async () => {
+				endRunPositionPeek();
+				cancelLegAnimation();
+				renderRunTrack();
+				// The panel gets another height when the run is finished.
+				await tick();
+				if (!runFinished || !activeCourse) return;
+				map.setBearing(0);
+				map.fitBounds(getFinishedRunBounds(activeCourse), {
+					// Room for the map buttons on the sides, the symbols and their numbers.
+					paddingTopLeft: [64, RUN_TOP_PAD_PX + 30],
+					paddingBottomRight: [96, (runPanel?.offsetHeight ?? RUN_BOTTOM_PAD_PX) + 40],
+					maxZoom: zoomForScale(DEFAULT_MAP_SCALE, activeCourse.startPoint.lat),
+					animate: false
+				});
+			};
+
+			createRunImage = async (signal) => {
+				const course = activeCourse;
+				if (!course) throw new Error('There is no course.');
+				const area = getFinishedRunBounds(course);
+				const bounds = {
+					south: area.getSouth(),
+					north: area.getNorth(),
+					west: area.getWest(),
+					east: area.getEast()
+				};
+				const date = new Date(runFinishedAt).toLocaleDateString('sv-SE');
+				const omaps = isOmapsLayerActive ? await getOmapsForImage(bounds) : [];
+				signal.throwIfAborted();
+				return createCourseImage({
+					course,
+					track: runTrack.lines(),
+					bounds,
+					omaps,
+					backgroundTileUrl: getBackgroundTileUrl,
+					attribution: [
+						...(omaps.length > 0 ? ['Orienteering maps: omaps.net'] : []),
+						getBackgroundAttribution()
+					].join(' | '),
+					title: `${date} · ${runSummary}`,
+					signal
+				});
+			};
 
 			// Small arrow beside the position dot, pointing at the next control.
 			// It is only on the map while the dot is.
@@ -1921,13 +2056,20 @@ locationButton.innerHTML = locationSvg.replace('<svg', '<svg width="18" height="
 			// Thin line where the runner has been, coloured by speed. It is only on
 			// the map while the position is shown, so a long run costs nothing to
 			// draw the rest of the time.
+			// After the finish it stays, thicker and with an outline.
 			const renderRunTrack = () => {
+				const lines = runTrack.lines();
 				if (runTrackLayers.length === 0) {
-					runTrackLayers = SPEED_COLORS.map(({ color }) =>
-						L.polyline([], { color, weight: 2, opacity: 1, interactive: false }).addTo(map)
-					);
+					const addLine = (color: string, weight: number) =>
+						L.polyline([], { color, weight, opacity: 1, interactive: false }).addTo(map);
+					runTrackLayers = [
+						addLine(TRACK_OUTLINE_COLOR, runFinished ? 6 : 0),
+						...SPEED_COLORS.map(({ color }) => addLine(color, runFinished ? 4 : 2))
+					];
 				}
-				runTrack.lines().forEach((lines, index) => runTrackLayers[index].setLatLngs(lines));
+				const [outline, ...colored] = runTrackLayers;
+				if (runFinished) outline.setLatLngs(lines.flat());
+				colored.forEach((layer, index) => layer.setLatLngs(lines[index]));
 			};
 
 			const hideRunPosition = () => {
@@ -2029,6 +2171,7 @@ locationButton.innerHTML = locationSvg.replace('<svg', '<svg width="18" height="
 				stopLocationWatch();
 				runActive = true;
 				runFinished = false;
+				runStartedAt = Date.now();
 				// The runner is standing at the start when pressing start.
 				foundControls.clear();
 				foundControls.add(0);
@@ -2278,7 +2421,10 @@ locationButton.innerHTML = locationSvg.replace('<svg', '<svg width="18" height="
 	{@const lastIndex = activeCourse.route.length - 1}
 	{@const targetLabel =
 		runNextIndex >= lastIndex ? 'Finish' : `Control ${runNextIndex} / ${lastIndex - 1}`}
-	<div class="run-panel absolute inset-x-0 bottom-0 z-[1001] bg-white/95 px-4 pt-3 shadow-2xl backdrop-blur-sm">
+	<div
+		bind:this={runPanel}
+		class="run-panel absolute inset-x-0 bottom-0 z-[1001] bg-white/95 px-4 pt-3 shadow-2xl backdrop-blur-sm"
+	>
 		{#if mapScale !== null}
 			<span
 				class="pointer-events-none absolute right-3 bottom-full mb-2 rounded bg-white/90 px-2 py-0.5 text-sm font-semibold tabular-nums text-gray-800 shadow"
@@ -2287,14 +2433,7 @@ locationButton.innerHTML = locationSvg.replace('<svg', '<svg width="18" height="
 			</span>
 		{/if}
 		{#if runFinished}
-			<p class="text-center text-2xl font-bold text-green-700">Course completed! 🎉</p>
-			<button
-				type="button"
-				onclick={() => stopRun()}
-				class="mt-3 w-full rounded-xl bg-gray-800 py-4 text-lg font-bold text-white"
-			>
-				Close
-			</button>
+			<RunResult summary={runSummary} createImage={createRunImage} onClose={() => stopRun()} />
 		{:else}
 			<div class="flex items-baseline justify-between gap-2">
 				<span class="text-xl font-bold text-gray-900">
