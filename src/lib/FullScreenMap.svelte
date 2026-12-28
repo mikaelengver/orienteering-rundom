@@ -208,6 +208,14 @@
 			attribution: '&copy; OpenStreetMap contributors | &copy; CyclOSM',
 			name: 'CyclOSM'
 		},
+		openTopo: {
+			url: 'https://tile.opentopomap.org/{z}/{x}/{y}.png',
+			attribution:
+				'&copy; OpenStreetMap contributors, SRTM | Map style: &copy; opentopomap.org (CC-BY-SA)',
+			name: 'OpenTopoMap',
+			// There are no sharper tiles, so closer views enlarge these.
+			maxNativeZoom: 17
+		},
 		stockholmGra: {
 			url: 'https://kartor.stockholm.se/bios/wms/app/baggis/web/WMS_STHLM_STOCKHOLMSKARTA_GRA',
 			attribution: 'Kartbakgrund: Stockholms stad (WMS)',
@@ -758,6 +766,15 @@ ${trkpts}
 			const omapsOverlayGroup = L.layerGroup();
 			const omapsCompositeLayer = L.layerGroup([omapsBackgroundLayer, omapsOverlayGroup]);
 
+			// The same orienteering maps, over OpenTopoMap. Only one base layer is on
+			// the map at a time, so both can share the overlay group.
+			const openTopoBackgroundLayer = L.tileLayer(MAP_CONFIGS.openTopo.url, {
+				attribution: MAP_CONFIGS.openTopo.attribution,
+				maxNativeZoom: MAP_CONFIGS.openTopo.maxNativeZoom,
+				maxZoom: 19
+			});
+			const openTopoCompositeLayer = L.layerGroup([openTopoBackgroundLayer, omapsOverlayGroup]);
+
 			const stockholmLayer = L.tileLayer.wms(MAP_CONFIGS.stockholmGra.url, {
 				format: 'image/png',
 				transparent: false,
@@ -1287,6 +1304,7 @@ ${trkpts}
 			// Create layer control
 			const baseLayers = {
 				Omaps: omapsCompositeLayer,
+				OpenTopoMap: openTopoCompositeLayer,
 				Stockholm: stockholmLayer,
 				OpenStreetMap: osmLayer,
 				CyclOSM: cyclosmLayer
@@ -1604,7 +1622,9 @@ locationButton.innerHTML = locationSvg.replace('<svg', '<svg width="18" height="
 					? MAP_CONFIGS.stockholmGra
 					: map.hasLayer(cyclosmLayer)
 						? MAP_CONFIGS.cyclosm
-						: MAP_CONFIGS.osm;
+						: map.hasLayer(openTopoCompositeLayer)
+							? MAP_CONFIGS.openTopo
+							: MAP_CONFIGS.osm;
 			const getBackgroundAttribution = () =>
 				getBackground().attribution.replaceAll('&copy;', '©');
 			const getBackgroundTileUrl = (z: number, x: number, y: number) => {
@@ -1632,7 +1652,8 @@ locationButton.innerHTML = locationSvg.replace('<svg', '<svg width="18" height="
 			};
 
 			map.on('baselayerchange', (event: LeafletEvent & { layer: Layer }) => {
-				isOmapsLayerActive = event.layer === omapsCompositeLayer;
+				isOmapsLayerActive =
+					event.layer === omapsCompositeLayer || event.layer === openTopoCompositeLayer;
 				if (isOmapsLayerActive) {
 					scheduleOmapsOverlayRefresh();
 				} else {
@@ -2009,6 +2030,9 @@ locationButton.innerHTML = locationSvg.replace('<svg', '<svg width="18" height="
 					bounds,
 					omaps,
 					backgroundTileUrl: getBackgroundTileUrl,
+					backgroundMaxZoom: map.hasLayer(openTopoCompositeLayer)
+						? MAP_CONFIGS.openTopo.maxNativeZoom
+						: undefined,
 					attribution: [
 						...(omaps.length > 0 ? ['Orienteering maps: omaps.net'] : []),
 						getBackgroundAttribution()

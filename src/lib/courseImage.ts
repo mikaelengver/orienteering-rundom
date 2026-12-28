@@ -28,6 +28,8 @@ export type CourseImageOptions = {
 	omaps: CourseImageOmap[];
 	/** Address of a square Web Mercator tile. The server must allow CORS. */
 	backgroundTileUrl: (z: number, x: number, y: number) => string;
+	/** The sharpest zoom level the background has tiles for. */
+	backgroundMaxZoom?: number;
 	attribution: string;
 	title: string;
 	signal?: AbortSignal;
@@ -240,12 +242,10 @@ async function drawBackground(
 	frame: Frame,
 	coverage: ReturnType<typeof createCoverage>,
 	tileUrl: CourseImageOptions['backgroundTileUrl'],
+	maxZoom = BACKGROUND_MAX_ZOOM,
 	signal?: AbortSignal
 ) {
-	const zoom = Math.min(
-		BACKGROUND_MAX_ZOOM,
-		Math.round(Math.log2(frame.scale / BACKGROUND_TILE_PX))
-	);
+	const zoom = Math.min(maxZoom, Math.round(Math.log2(frame.scale / BACKGROUND_TILE_PX)));
 	const side = frame.scale / 2 ** zoom;
 	const tiles: { x: number; y: number; left: number; top: number }[] = [];
 	for (let y = Math.floor(frame.originY / side); y * side < frame.originY + frame.height; y++) {
@@ -395,7 +395,7 @@ function drawFooter(
 
 /** The finished picture as a JPEG file. */
 export async function createCourseImage(options: CourseImageOptions): Promise<Blob> {
-	const { course, track, bounds, omaps, backgroundTileUrl, signal } = options;
+	const { course, track, bounds, omaps, backgroundTileUrl, backgroundMaxZoom, signal } = options;
 	const frame = createFrame(bounds);
 	// The footer is laid out for a width of 640 units.
 	const footerHeight = Math.round((frame.width / 640) * 100);
@@ -411,7 +411,7 @@ export async function createCourseImage(options: CourseImageOptions): Promise<Bl
 		context.globalCompositeOperation = 'destination-over';
 		const coverage = createCoverage(frame);
 		for (const omap of omaps) await drawOmap(context, frame, coverage, omap, signal);
-		await drawBackground(context, frame, coverage, backgroundTileUrl, signal);
+		await drawBackground(context, frame, coverage, backgroundTileUrl, backgroundMaxZoom, signal);
 		context.fillStyle = 'white';
 		context.fillRect(0, 0, frame.width, frame.height);
 
