@@ -35,6 +35,14 @@
 		type OmapsProjection,
 		type OmapsTile
 	} from '$lib/omapsTiles';
+	import {
+		ALVSJO_BOUNDS,
+		ALVSJO_MAX_ZOOM,
+		ALVSJO_MIN_ZOOM,
+		ALVSJO_OUTLINE,
+		ALVSJO_TILE_URL,
+		alvsjoTileUrlsInArea
+	} from '$lib/alvsjoMap';
 	import { createSpeedMeter, formatPace } from '$lib/runSpeed';
 	import { createRunTrack, SPEED_COLORS } from '$lib/runTrack';
 	import { faCircleNodes } from '@fortawesome/free-solid-svg-icons';
@@ -775,6 +783,23 @@ ${trkpts}
 			});
 			const openTopoCompositeLayer = L.layerGroup([openTopoBackgroundLayer, omapsOverlayGroup]);
 
+			// The map of Älvsjö, with OpenStreetMap around it.
+			const alvsjoBackgroundLayer = L.tileLayer(MAP_CONFIGS.osm.url, {
+				attribution: MAP_CONFIGS.osm.attribution,
+				maxZoom: 19
+			});
+			const alvsjoMapLayer = L.tileLayer(ALVSJO_TILE_URL, {
+				bounds: [
+					[ALVSJO_BOUNDS.south, ALVSJO_BOUNDS.west],
+					[ALVSJO_BOUNDS.north, ALVSJO_BOUNDS.east]
+				],
+				minZoom: ALVSJO_MIN_ZOOM,
+				maxNativeZoom: ALVSJO_MAX_ZOOM,
+				maxZoom: 19,
+				zIndex: 2
+			});
+			const alvsjoCompositeLayer = L.layerGroup([alvsjoBackgroundLayer, alvsjoMapLayer]);
+
 			const stockholmLayer = L.tileLayer.wms(MAP_CONFIGS.stockholmGra.url, {
 				format: 'image/png',
 				transparent: false,
@@ -1230,7 +1255,8 @@ ${trkpts}
 			// go to the browser's cache and are not unpacked, so they take no memory.
 			const preloadOmapsForCourse = async (course: OrienteeringCourse) => {
 				omapsPreload?.abort();
-				if (!isOmapsLayerActive) return;
+				const isAlvsjoActive = map.hasLayer(alvsjoCompositeLayer);
+				if (!isOmapsLayerActive && !isAlvsjoActive) return;
 				const preload = new AbortController();
 				omapsPreload = preload;
 
@@ -1249,7 +1275,7 @@ ${trkpts}
 				});
 
 				try {
-					const polygons = await loadOmapsPolygons();
+					const polygons = isAlvsjoActive ? [] : await loadOmapsPolygons();
 					const urls: string[] = [];
 					for (const { lat, lng } of points) {
 						const dLat = radiusM / 111320;
@@ -1261,6 +1287,11 @@ ${trkpts}
 							[south, east],
 							[south, west]
 						];
+						if (isAlvsjoActive) {
+							for (const url of alvsjoTileUrlsInArea({ south, north, west, east })) {
+								if (!urls.includes(url)) urls.push(url);
+							}
+						}
 						for (const { id } of findOmaps(polygons, { south, north, west, east })) {
 							const detail = await loadOmapsMapDetail(id);
 							const projection = detail ? createOmapsProjection(detail) : null;
@@ -1304,6 +1335,7 @@ ${trkpts}
 			// Create layer control
 			const baseLayers = {
 				Omaps: omapsCompositeLayer,
+				Älvsjö: alvsjoCompositeLayer,
 				OpenTopoMap: openTopoCompositeLayer,
 				Stockholm: stockholmLayer,
 				OpenStreetMap: osmLayer,
@@ -2029,10 +2061,24 @@ locationButton.innerHTML = locationSvg.replace('<svg', '<svg width="18" height="
 					track: runTrack.lines(),
 					bounds,
 					omaps,
-					backgroundTileUrl: getBackgroundTileUrl,
-					backgroundMaxZoom: map.hasLayer(openTopoCompositeLayer)
-						? MAP_CONFIGS.openTopo.maxNativeZoom
-						: undefined,
+					backgrounds: [
+						...(map.hasLayer(alvsjoCompositeLayer)
+							? [
+									{
+										tileUrl: (z: number, x: number, y: number) =>
+											L.Util.template(ALVSJO_TILE_URL, { z, x, y }),
+										maxZoom: ALVSJO_MAX_ZOOM,
+										outline: ALVSJO_OUTLINE
+									}
+								]
+							: []),
+						{
+							tileUrl: getBackgroundTileUrl,
+							maxZoom: map.hasLayer(openTopoCompositeLayer)
+								? MAP_CONFIGS.openTopo.maxNativeZoom
+								: undefined
+						}
+					],
 					attribution: [
 						...(omaps.length > 0 ? ['Orienteering maps: omaps.net'] : []),
 						getBackgroundAttribution()

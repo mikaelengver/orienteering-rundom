@@ -20,16 +20,23 @@ export type CourseImageOmap = {
 	outline: ReadonlyArray<Point> | null;
 };
 
+export type CourseImageBackground = {
+	/** Address of a square Web Mercator tile. The server must allow CORS. */
+	tileUrl: (z: number, x: number, y: number) => string;
+	/** The sharpest zoom level there are tiles for. */
+	maxZoom?: number;
+	/** The area the map covers, when that is not the whole world. */
+	outline?: ReadonlyArray<Readonly<Point>>;
+};
+
 export type CourseImageOptions = {
 	course: OrienteeringCourse;
 	track: RunTrackLines;
 	bounds: Bounds;
 	/** Orienteering maps, the topmost first. */
 	omaps: CourseImageOmap[];
-	/** Address of a square Web Mercator tile. The server must allow CORS. */
-	backgroundTileUrl: (z: number, x: number, y: number) => string;
-	/** The sharpest zoom level the background has tiles for. */
-	backgroundMaxZoom?: number;
+	/** Maps under the orienteering maps, the topmost first. */
+	backgrounds: CourseImageBackground[];
 	attribution: string;
 	title: string;
 	signal?: AbortSignal;
@@ -241,13 +248,13 @@ async function drawBackground(
 	context: CanvasRenderingContext2D,
 	frame: Frame,
 	coverage: ReturnType<typeof createCoverage>,
-	tileUrl: CourseImageOptions['backgroundTileUrl'],
-	maxZoom = BACKGROUND_MAX_ZOOM,
+	{ tileUrl, maxZoom = BACKGROUND_MAX_ZOOM, outline }: CourseImageBackground,
 	signal?: AbortSignal
 ) {
 	const zoom = Math.min(maxZoom, Math.round(Math.log2(frame.scale / BACKGROUND_TILE_PX)));
 	const side = frame.scale / 2 ** zoom;
-	const tiles: { x: number; y: number; left: number; top: number }[] = [];
+	const outlineShape = outline?.map((latLng) => frame.toPixel(latLng));
+	const tiles: { x: number; y: number; left: number; top: number; shapes: Point[][] }[] = [];
 	for (let y = Math.floor(frame.originY / side); y * side < frame.originY + frame.height; y++) {
 		for (let x = Math.floor(frame.originX / side); x * side < frame.originX + frame.width; x++) {
 			const left = x * side - frame.originX;
@@ -258,13 +265,17 @@ async function drawBackground(
 				[left + side, top + side],
 				[left, top + side]
 			];
-			if (coverage.isNeeded(shape)) tiles.push({ x, y, left, top });
+			const shapes = outlineShape ? [shape, outlineShape] : [shape];
+			if (coverage.isNeeded(...shapes)) tiles.push({ x, y, left, top, shapes });
 		}
 	}
 	await drawImages(
 		tiles,
 		({ x, y }) => tileUrl(zoom, x, y),
-		(image, { left, top }) => context.drawImage(image, left, top, side + 0.5, side + 0.5),
+		(image, { left, top, shapes }) => {
+			context.drawImage(image, left, top, side + 0.5, side + 0.5);
+			coverage.fill(...shapes);
+		},
 		signal
 	);
 }
@@ -395,7 +406,7 @@ function drawFooter(
 
 /** The finished picture as a JPEG file. */
 export async function createCourseImage(options: CourseImageOptions): Promise<Blob> {
-	const { course, track, bounds, omaps, backgroundTileUrl, backgroundMaxZoom, signal } = options;
+	const { course, track, bounds, omaps, backgrounds, signal } = options;
 	const frame = createFrame(bounds);
 	// The footer is laid out for a width of 640 units.
 	const footerHeight = Math.round((frame.width / 640) * 100);
@@ -411,7 +422,9 @@ export async function createCourseImage(options: CourseImageOptions): Promise<Bl
 		context.globalCompositeOperation = 'destination-over';
 		const coverage = createCoverage(frame);
 		for (const omap of omaps) await drawOmap(context, frame, coverage, omap, signal);
-		await drawBackground(context, frame, coverage, backgroundTileUrl, backgroundMaxZoom, signal);
+		for (const background of backgrounds) {
+			await drawBackground(context, frame, coverage, background, signal);
+		}
 		context.fillStyle = 'white';
 		context.fillRect(0, 0, frame.width, frame.height);
 
