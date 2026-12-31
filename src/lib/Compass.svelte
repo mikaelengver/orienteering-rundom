@@ -10,7 +10,14 @@
 		requestPermission?: () => Promise<'granted' | 'denied'>;
 	};
 
-	let { onDenied = () => {} }: { onDenied?: () => void } = $props();
+	let {
+		onDenied = () => {},
+		controlHeading = null
+	}: {
+		onDenied?: () => void;
+		/** Direction to the next control, in degrees from magnetic north. */
+		controlHeading?: number | null;
+	} = $props();
 
 	const TICKS = Array.from({ length: 24 }, (_, i) => i * 15);
 	const LABELS = [
@@ -129,6 +136,21 @@
 					>
 				{/each}
 			</g>
+			{#if rotation !== null && controlHeading !== null}
+				<!-- Next control: just outside the compass, turning with the dial. -->
+				<g class="dial" style:transform={`rotate(${-rotation}deg)`}>
+					<circle
+						class="control-dot"
+						cx="50"
+						cy="-9"
+						r="7"
+						fill="#2563eb"
+						stroke="white"
+						stroke-width="2"
+						transform={`rotate(${controlHeading} 50 50)`}
+					/>
+				</g>
+			{/if}
 			<!-- Fixed line: the direction the phone points. -->
 			<line x1="50" y1="0" x2="50" y2="10" stroke="white" stroke-width="4" />
 			{#if heading === null}
@@ -152,12 +174,17 @@
 	.compass {
 		position: absolute;
 		top: calc(env(safe-area-inset-top, 0px) + 16px);
-		right: 10px;
+		right: 16px;
 		z-index: 1000;
 		width: 72px;
 		height: 72px;
 		border-radius: 9999px;
 		filter: drop-shadow(0 1px 3px rgba(0, 0, 0, 0.5));
+	}
+
+	/* The control dot sits outside the round dial. */
+	.compass svg {
+		overflow: visible;
 	}
 
 	.dial {

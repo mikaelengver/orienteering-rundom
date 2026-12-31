@@ -45,6 +45,7 @@
 	} from '$lib/alvsjoMap';
 	import { createSpeedMeter, formatPace } from '$lib/runSpeed';
 	import { createRunTrack, SPEED_COLORS } from '$lib/runTrack';
+	import geomagnetism from 'geomagnetism';
 	import { faCircleNodes } from '@fortawesome/free-solid-svg-icons';
 
 	type TrailPoint = {
@@ -116,6 +117,9 @@
 		Promise.reject(new Error('Map is not ready yet.'))
 	);
 	let runDistanceM: number | null = $state(null);
+	// Direction to the next control in degrees from magnetic north, like the compass.
+	let runControlHeading: number | null = $state(null);
+	let runDeclination: number | null = null;
 	let runAccuracyM: number | null = $state(null);
 	let runDwellMs = $state(0);
 	const runSpeedMeter = createSpeedMeter();
@@ -1984,6 +1988,13 @@ locationButton.innerHTML = locationSvg.replace('<svg', '<svg width="18" height="
 					L.latLng(target[0], target[1])
 				);
 				runDistanceM = distance;
+				// The map uses true north but the compass magnetic north. The difference
+				// (about 8° in Stockholm) is the same for the whole run.
+				runDeclination ??= geomagnetism
+					.model()
+					.point([runLastPosition.lat, runLastPosition.lng]).decl;
+				runControlHeading =
+					getLegBearing(runLastPosition, { lat: target[0], lng: target[1] }) - runDeclination;
 				if (distance <= RUN_CONTROL_RADIUS_M) {
 					if (runDwellStart === null) runDwellStart = Date.now();
 				} else {
@@ -2257,6 +2268,7 @@ locationButton.innerHTML = locationSvg.replace('<svg', '<svg width="18" height="
 				setWakeLockEnabled(true);
 				if (runTicker) clearInterval(runTicker);
 				runSpeedMeter.reset();
+				runDeclination = null;
 				runTrack.reset();
 				runSpeedMps = null;
 				runTicker = setInterval(() => {
@@ -2452,7 +2464,11 @@ locationButton.innerHTML = locationSvg.replace('<svg', '<svg width="18" height="
 		</button>
 	</div>
 {/if}
-<Compass bind:this={compass} onDenied={handleCompassDenied} />
+<Compass
+	bind:this={compass}
+	onDenied={handleCompassDenied}
+	controlHeading={runDistanceM === null ? null : runControlHeading}
+/>
 {#if !runActive && !pendingControlEdit && (activeCourse || (gpxDownloadUrl && !isRecordingTrail))}
 	<div class="run-bottom absolute left-1/2 z-[1000] flex -translate-x-1/2 flex-col items-center gap-2">
 		{#if activeCourse}
